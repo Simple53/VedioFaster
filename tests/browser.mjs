@@ -111,10 +111,42 @@ export async function run(browser) {
     }, { pages: { '/player': video(short) } });
   reports.push('同源 iframe 及父页面下一集按钮');
 
-  await fixture(source, '<main>课程进度</main>', async page => {
-    await page.getByText('请先打开课程播放器', { exact: true }).waitFor();
-  }, { origin: 'https://kwstudy.neea.edu.cn', path: '/Staff/DetailStaffProgress' });
-  reports.push('培训平台入口提示（本地模拟）');
+  const catalog = '/Staff/DetailStaffProgress';
+  const lesson = id => `/Staff/ShowVideo/?staffCourseProgressSID=${id}&gongingTrainingSID=demo`;
+  function row(id, status) {
+    return `<tr id="tableDataGrid_datagrid-row-${id}"><td>${status}</td>
+      <td><button class="studyBtn" onclick="window.open('${lesson(id)}')">学习</button></td></tr>`;
+  }
+  await fixture(source, '<a href="/Staff/Index">模拟登录</a>', async page => {
+    await page.getByText('登录后查找培训课程', { exact: true }).waitFor();
+    await page.getByRole('button', { name: '开始连播' }).click();
+    await page.getByRole('link', { name: '模拟登录' }).click();
+    await page.waitForURL(url => url.searchParams.get('staffCourseProgressSID') === 'first');
+    await page.waitForURL(url => url.searchParams.get('staffCourseProgressSID') === 'next');
+    await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+    assert.equal(page.context().pages().length, 1);
+  }, {
+    origin: 'https://kwstudy.neea.edu.cn',
+    path: '/Home/Index',
+    pages: {
+      '/Staff/Index': '<button onclick="location.href=\'/Staff/DetailsTraining\'">进行中</button>',
+      '/Staff/DetailsTraining': `<button onclick="window.open('${catalog}?trainingSID=demo')">进入学习</button>`,
+      [catalog]: `<table></table><script>
+        const pending = sessionStorage.getItem('fixture.completed') ? '' : ${JSON.stringify(row('first', '学习中'))};
+        document.querySelector('table').innerHTML =
+          ${JSON.stringify(row('previous', '已完成'))} + pending + ${JSON.stringify(row('next', '未学习'))};
+      </script>`,
+      '/Staff/ShowVideo/': `<main></main><script>
+        const initial = new URLSearchParams(location.search).get('staffCourseProgressSID') === 'first';
+        document.querySelector('main').innerHTML = initial ?
+          ${JSON.stringify(video(short))} : ${JSON.stringify(video(long))};
+        if (initial) document.querySelector('video').addEventListener('ended', () => {
+          sessionStorage.setItem('fixture.completed', '1');
+        });
+      </script>`,
+    },
+  });
+  reports.push('培训平台模拟：登录后进入课程，按目录切到下一节并续播');
 
   return { fullLines: lines(source), basicLines: lines(basic), reports };
 }

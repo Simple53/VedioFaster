@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VedioFaster 视频连播
 // @namespace    https://github.com/Simple53/VedioFaster
-// @version      0.0.1
+// @version      0.0.1.3
 // @description  播完当前网页视频后，使用页面提供的下一集入口继续播放
 // @match        *://*/*
 // @noframes
@@ -19,6 +19,7 @@
   try { enabled = sessionStorage.getItem(key) === 'true'; } catch { /* Tab-only fallback. */ }
   let current;
   let view;
+  let lastMessage;
   let timer;
   const source = video => video.currentSrc || video.src || video.srcObject;
   const visible = element => element.getClientRects().length > 0 &&
@@ -48,6 +49,9 @@
   }
 
   function show(message) {
+    const state = `${enabled}:${message}`;
+    if (state === lastMessage) return;
+    lastMessage = state;
     view ??= (enhancedView || basicView)(toggle);
     view.update(enabled, message);
   }
@@ -69,7 +73,12 @@
     if (!enabled || entry.video.ended || !entry.source || entry.attempted) return;
     entry.attempted = true;
     if (!entry.video.paused) return;
-    entry.video.play().catch(() => {
+    entry.video.play().catch(async error => {
+      if (site?.player && error.name === 'NotAllowedError' && enabled && current === entry &&
+          !entry.video.muted) {
+        entry.video.muted = true;
+        try { await entry.video.play(); return; } catch { entry.video.muted = false; }
+      }
       if (enabled && current === entry) show('请点击播放器上的播放按钮');
     });
   }
@@ -80,7 +89,7 @@
     const video = videos.find(item => !item.paused && !item.ended) ||
       (videos.includes(current?.video) ? current.video : videos[0]);
     if (video === current?.video && (!video || source(video) === current.source)) {
-      if (!video && showOnPage?.() && !view) show('请先打开课程播放器');
+      if (!video && site && startPlayback) site.enter();
       return;
     }
     clearTimeout(timer);
@@ -92,6 +101,7 @@
       return;
     }
     const entry = { video, source: source(video), attempted: false };
+    const onPause = site?.player ? site.onPause(video) : undefined;
     const playing = () => {
       if (enabled) show('播放中 · 播完后查找下一集');
     };
@@ -103,6 +113,7 @@
         scan();
         if (!enabled || current !== entry || location.href !== url || !video.ended) return;
         const next = findNext(video);
+        if (!next && site?.player && site.finish()) return;
         show(next ? '正在打开下一集' : '已播完 · 请手动选择下一集');
         next?.click();
       }, 800);
@@ -110,10 +121,15 @@
     entry.detach = () => {
       video.removeEventListener('playing', playing);
       video.removeEventListener('ended', ended);
+      if (onPause) {
+        video.removeEventListener('pause', onPause.resume);
+        onPause.detach();
+      }
     };
     current = entry;
     video.addEventListener('playing', playing);
     video.addEventListener('ended', ended);
+    if (onPause) video.addEventListener('pause', onPause.resume);
     show(enabled ? '连播已开启' : '播放结束后打开下一集');
     if (startPlayback) play(entry);
   }
@@ -128,17 +144,139 @@
     if (enabled && current) {
       current.attempted = false;
       play(current);
+    } else if (enabled) {
+      site?.enter();
     }
   }
 
   let discover;
   let playerRoots;
-  let showOnPage;
+  let site;
   let enhancedView;
 
   // BEGIN OPTIONAL
-  showOnPage = () => location.hostname === 'kwstudy.neea.edu.cn' &&
-    location.pathname.toLowerCase().startsWith('/staff/');
+  if (location.hostname === 'kwstudy.neea.edu.cn') {
+    const path = location.pathname.toLowerCase().replace(/\/$/, '');
+    const home = ['/home/index', '/home', ''].includes(path);
+    const catalog = path === '/staff/detailstaffprogress';
+    const staff = path === '/staff/index' || path === '/staff';
+    const details = path === '/staff/detailstraining';
+    const player = path === '/staff/showvideo';
+    const lastKey = 'VedioFaster.completedPlayer';
+    const query = new URLSearchParams(location.search);
+    let opening = false;
+    let pendingFinish = false;
+
+    function openInTab(control, route) {
+      const nativeOpen = window.open;
+      const restore = () => {
+        if (window.open === sameTabOpen) window.open = nativeOpen;
+      };
+      function sameTabOpen(url, ...options) {
+        const destination = new URL(url || 'about:blank', location.href);
+        if (destination.origin !== location.origin ||
+            destination.pathname.toLowerCase().replace(/\/$/, '') !== route) {
+          return nativeOpen.call(window, url, ...options);
+        }
+        restore();
+        if (!enabled) return window;
+        const lesson = destination.searchParams.get('staffCourseProgressSID');
+        if (lesson && lesson === sessionStorage.getItem(lastKey)) {
+          show('平台尚未更新上一节进度 · 请刷新目录后继续');
+          return window;
+        }
+        location.assign(destination.href);
+        return window;
+      }
+      // Follow the site's own destination without losing the current tab's playback setting.
+      window.open = sameTabOpen;
+      setTimeout(restore, 4000);
+      control.click();
+    }
+
+    if (home || catalog || staff || details || player) site = {
+      player,
+      enter() {
+        if (opening || player) return;
+        if (home) {
+          if (!view || enabled) show('登录后查找培训课程');
+          return;
+        }
+        if (!enabled) {
+          if (!view) show('从平台目录打开待学习课程');
+          return;
+        }
+        if (staff || details) {
+          const links = [...document.querySelectorAll('a[href]')].filter(link =>
+            visible(link) && link.origin === location.origin &&
+            /^\/staff\/detailstaffprogress\/?$/i.test(link.pathname));
+          const destinations = [...new Set(links.map(link => link.href))];
+          if (destinations.length === 1) {
+            opening = true;
+            location.assign(destinations[0]);
+          } else {
+            const label = staff ? '进行中' : '进入学习';
+            const active = [...document.querySelectorAll('button')].filter(button =>
+              visible(button) && !button.disabled && button.textContent.trim() === label);
+            if (!destinations.length && active.length === 1) {
+              opening = true;
+              show(staff ? '正在进入进行中的培训' : '正在打开课程目录');
+              openInTab(active[0], staff ? '/staff/detailstraining' : '/staff/detailstaffprogress');
+            } else {
+              show('请先选择要学习的培训');
+            }
+          }
+          return;
+        }
+        const rows = [...document.querySelectorAll('tr[id^="tableDataGrid_datagrid-row-"]')];
+        const pending = rows.filter(row => visible(row) && /学习中|未学习/.test(row.innerText));
+        const row = pending.find(item => item.innerText.includes('学习中')) || pending[0];
+        const control = [...(row?.querySelectorAll('button.studyBtn') || [])]
+          .find(button => visible(button) && !button.matches(':disabled, [aria-disabled="true"]') &&
+            (button.value || button.textContent).trim() === '学习');
+        if (control) {
+          opening = true;
+          show('正在打开待学习课程');
+          openInTab(control, '/staff/showvideo');
+        } else {
+          show(rows.length ? '当前目录没有可自动打开的待学习课程' : '等待平台加载课程目录');
+        }
+      },
+      finish() {
+        const training = query.get('gongingTrainingSID');
+        const lesson = query.get('staffCourseProgressSID');
+        if (!training || !lesson) return false;
+        if (pendingFinish) return true;
+        pendingFinish = true;
+        const playerUrl = location.href;
+        sessionStorage.setItem(lastKey, lesson);
+        show('已播完 · 等待平台保存进度');
+        setTimeout(() => {
+          pendingFinish = false;
+          if (!enabled || location.href !== playerUrl) return;
+          const catalogUrl = new URL('/Staff/DetailStaffProgress', location.origin);
+          catalogUrl.searchParams.set('trainingSID', training);
+          location.assign(catalogUrl.href);
+        }, 4500);
+        return true;
+      },
+      onPause(video) {
+        let resumed = false;
+        const reset = () => { resumed = false; };
+        window.addEventListener('focus', reset);
+        return {
+          detach: () => window.removeEventListener('focus', reset),
+          resume() {
+            if (!enabled || resumed || !video.paused || video.ended || video.seeking || document.hasFocus()) return;
+            resumed = true;
+            video.play().catch(() => {
+              if (enabled) show('后台播放已暂停 · 请返回播放器');
+            });
+          },
+        };
+      },
+    };
+  }
 
   playerRoots = video => {
     const roots = [];
