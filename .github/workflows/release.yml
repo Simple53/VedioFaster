@@ -1,0 +1,39 @@
+name: Publish userscript
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/release.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: vediofaster-release
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Publish the version declared by the userscript
+        shell: bash
+        run: |
+          asset=vediofaster.user.js
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/$asset?ref=$GITHUB_SHA" > "$asset"
+          node --check "$asset"
+          version=$(awk '$2 == "@version" { print $3 }' "$asset")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == push && "$version" != 0.0.1 ]]; then
+            exit 0
+          fi
+          tag="v$version"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url --jq .url; then
+            exit 0
+          fi
+          gh release create "$tag" "$asset" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" \
+            --notes 'Tampermonkey 网页视频连播版本。培训平台入口已验证跳转行为，登录后的课程连播尚待实站验证。'
