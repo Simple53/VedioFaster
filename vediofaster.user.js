@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         VedioFaster 视频连播
+// @name         VedioFaster 通用视频连播
 // @namespace    https://github.com/Simple53/VedioFaster
-// @version      0.0.1.3
-// @description  播完当前网页视频后，使用页面提供的下一集入口继续播放
+// @version      0.1.0
+// @description  通用网页视频连播：自动识别课程目录与并列菜单（必修/选修/拓展等）、定时保活防超时、浏览器缓存 Token 登录
 // @match        *://*/*
 // @noframes
 // @run-at       document-idle
@@ -22,11 +22,11 @@
   let lastMessage;
   let timer;
   const source = video => video.currentSrc || video.src || video.srcObject;
-  const visible = element => element.getClientRects().length > 0 &&
+  const visible = element => element && element.getClientRects().length > 0 &&
     element.ownerDocument.defaultView.getComputedStyle(element).visibility === 'visible';
 
   function nextControl(root) {
-    const nextLabel = /^(?:下一集|下一节|下一课|下一讲|下一个视频|下一节课|next (?:episode|lesson|video|lecture))$/i;
+    const nextLabel = /^(?:下一集|下一节|下一课|下一讲|下一个视频|下一节课|下一章|next (?:episode|lesson|video|lecture|chapter))$/i;
     const matches = [...root.querySelectorAll('a[rel~="next"], a[href], button, [role="button"]')]
       .filter(control => {
         if (!visible(control) || control.closest('[inert], [hidden], [aria-disabled="true"]') ||
@@ -52,7 +52,7 @@
     const state = `${enabled}:${message}`;
     if (state === lastMessage) return;
     lastMessage = state;
-    view ??= (enhancedView || basicView)(toggle);
+    view ??= (enhancedView || basicView)(toggle, site?.panelApi);
     view.update(enabled, message);
   }
 
@@ -74,7 +74,7 @@
     entry.attempted = true;
     if (!entry.video.paused) return;
     entry.video.play().catch(async error => {
-      if (site?.player && error.name === 'NotAllowedError' && enabled && current === entry &&
+      if (site && error.name === 'NotAllowedError' && enabled && current === entry &&
           !entry.video.muted) {
         entry.video.muted = true;
         try { await entry.video.play(); return; } catch { entry.video.muted = false; }
@@ -90,6 +90,7 @@
       (videos.includes(current?.video) ? current.video : videos[0]);
     if (video === current?.video && (!video || source(video) === current.source)) {
       if (!video && site && startPlayback) site.enter();
+      if (site) site.onTick(current?.video);
       return;
     }
     clearTimeout(timer);
@@ -98,12 +99,14 @@
     current = undefined;
     if (!video) {
       show('等待课程播放器');
+      if (site && startPlayback) site.enter();
       return;
     }
     const entry = { video, source: source(video), attempted: false };
-    const onPause = site?.player ? site.onPause(video) : undefined;
+    const onPause = site ? site.onPause(video) : undefined;
     const playing = () => {
-      if (enabled) show('播放中 · 播完后查找下一集');
+      site?.onPlaying?.(video);
+      if (enabled) show('播放中 · 播完后自动续播');
     };
     const ended = () => {
       if (!enabled || !video.ended || timer) return;
@@ -113,9 +116,13 @@
         scan();
         if (!enabled || current !== entry || location.href !== url || !video.ended) return;
         const next = findNext(video);
-        if (!next && site?.player && site.finish()) return;
-        show(next ? '正在打开下一集' : '已播完 · 请手动选择下一集');
-        next?.click();
+        if (next) {
+          show('正在打开下一集');
+          next.click();
+          return;
+        }
+        if (site?.finish(video)) return;
+        show('已播完 · 请手动选择下一集');
       }, 800);
     };
     entry.detach = () => {
@@ -139,8 +146,9 @@
     try { sessionStorage.setItem(key, String(enabled)); } catch { /* Keep current tab state. */ }
     clearTimeout(timer);
     timer = undefined;
+    site?.onToggle?.(enabled);
     scan(false);
-    show(enabled ? (current ? '连播已开启' : '等待课程播放器') : '连播已停止');
+    show(enabled ? (current ? '连播已开启' : '正在识别页面结构') : '连播已停止');
     if (enabled && current) {
       current.attempted = false;
       play(current);
@@ -155,128 +163,823 @@
   let enhancedView;
 
   // BEGIN OPTIONAL
-  if (location.hostname === 'kwstudy.neea.edu.cn') {
-    const path = location.pathname.toLowerCase().replace(/\/$/, '');
-    const home = ['/home/index', '/home', ''].includes(path);
-    const catalog = path === '/staff/detailstaffprogress';
-    const staff = path === '/staff/index' || path === '/staff';
-    const details = path === '/staff/detailstraining';
-    const player = path === '/staff/showvideo';
-    const lastKey = 'VedioFaster.completedPlayer';
-    const query = new URLSearchParams(location.search);
-    let opening = false;
-    let pendingFinish = false;
+  const KEYS = {
+    catalogUrl: 'VedioFaster.catalogUrl',
+    lastActiveUrl: 'VedioFaster.lastActiveUrl',
+    completedLesson: 'VedioFaster.completedLesson',
+    completedAt: 'VedioFaster.completedAt',
+    visitedTabs: 'VedioFaster.visitedTabs',
+    activeTab: 'VedioFaster.activeTab',
+    retryReload: 'VedioFaster.retryReload',
+    tokenGuard: 'VedioFaster.tokenGuard',
+    config: 'VedioFaster.config',
+    tokenCache: 'VedioFaster.tokenCache',
+  };
 
-    function openInTab(control, route) {
-      const nativeOpen = window.open;
-      const restore = () => {
-        if (window.open === sameTabOpen) window.open = nativeOpen;
-      };
-      function sameTabOpen(url, ...options) {
-        const destination = new URL(url || 'about:blank', location.href);
-        if (destination.origin !== location.origin ||
-            destination.pathname.toLowerCase().replace(/\/$/, '') !== route) {
-          return nativeOpen.call(window, url, ...options);
-        }
-        restore();
-        if (!enabled) return window;
-        const lesson = destination.searchParams.get('staffCourseProgressSID');
-        if (lesson && lesson === sessionStorage.getItem(lastKey)) {
-          show('平台尚未更新上一节进度 · 请刷新目录后继续');
-          return window;
-        }
-        location.assign(destination.href);
-        return window;
-      }
-      // Follow the site's own destination without losing the current tab's playback setting.
-      window.open = sameTabOpen;
-      setTimeout(restore, 4000);
-      control.click();
+  const DEFAULT_CONFIG = {
+    keepAliveMinutes: 10,
+    autoTokenLogin: true,
+    stallTimeoutSec: 90,
+    finishDelayMs: 4000,
+    tabSettleMs: 1200,
+  };
+
+  const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
+  const sGet = k => { try { return sessionStorage.getItem(k); } catch { return null; } };
+  const sSet = (k, v) => { try { if (v == null) sessionStorage.removeItem(k); else sessionStorage.setItem(k, v); } catch { /* ignore */ } };
+  const lGet = k => { try { return localStorage.getItem(k); } catch { return null; } };
+  const lSet = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* ignore */ } };
+  const readJson = (getter, k, fallback) => {
+    try {
+      const raw = getter(k);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch {
+      return fallback;
     }
+  };
 
-    if (home || catalog || staff || details || player) site = {
-      player,
-      enter() {
-        if (opening || player) return;
-        if (home) {
-          if (!view || enabled) show('登录后查找培训课程');
-          return;
-        }
-        if (!enabled) {
-          if (!view) show('从平台目录打开待学习课程');
-          return;
-        }
-        if (staff || details) {
-          const links = [...document.querySelectorAll('a[href]')].filter(link =>
-            visible(link) && link.origin === location.origin &&
-            /^\/staff\/detailstaffprogress\/?$/i.test(link.pathname));
-          const destinations = [...new Set(links.map(link => link.href))];
-          if (destinations.length === 1) {
-            opening = true;
-            location.assign(destinations[0]);
-          } else {
-            const label = staff ? '进行中' : '进入学习';
-            const active = [...document.querySelectorAll('button')].filter(button =>
-              visible(button) && !button.disabled && button.textContent.trim() === label);
-            if (!destinations.length && active.length === 1) {
-              opening = true;
-              show(staff ? '正在进入进行中的培训' : '正在打开课程目录');
-              openInTab(active[0], staff ? '/staff/detailstraining' : '/staff/detailstaffprogress');
-            } else {
-              show('请先选择要学习的培训');
+  function getConfig() {
+    const saved = readJson(lGet, KEYS.config, {});
+    return { ...DEFAULT_CONFIG, ...(saved && typeof saved === 'object' ? saved : {}) };
+  }
+
+  function saveConfig(patch) {
+    const next = { ...getConfig(), ...patch };
+    lSet(KEYS.config, JSON.stringify(next));
+    return next;
+  }
+
+  function isDisabledControl(el) {
+    if (!el || !visible(el)) return true;
+    if (el.closest('[inert], [hidden], [aria-disabled="true"]')) return true;
+    if (el.matches(':disabled, [disabled], .disabled, .is-disabled, .ant-btn-disabled')) return true;
+    return false;
+  }
+
+  function isActiveElement(el) {
+    if (!el) return false;
+    if (el.getAttribute('aria-selected') === 'true') return true;
+    if (['page', 'true', 'step'].includes(el.getAttribute('aria-current'))) return true;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (/(?:^|[-_\s])(active|selected|current|is-active|is-selected|tabs-selected|layui-this|ant-tabs-tab-active|on|cur)(?:$|[-_\s])/i.test(cls)) {
+      return true;
+    }
+    const parent = el.parentElement;
+    if (parent && (parent.localName === 'li' || parent.getAttribute('role') === 'presentation')) {
+      const pCls = typeof parent.className === 'string' ? parent.className : '';
+      if (/(?:^|[-_\s])(active|selected|current|is-active|tabs-selected|layui-this|on|cur)(?:$|[-_\s])/i.test(pCls)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // ---------- Browser Token Cache & Auto Login ----------
+  const LOGIN_URL_RE = /(?:^|[\/#?&=_-])(?:login|signin|sign-in|logon|passport|sso|cas|oauth)(?:$|[\/#?&.=_-])/i;
+  const AUTH_KEY_RE = /token|auth|jwt|ticket|session|access|refresh|sid|uid|user|login|credential|bearer|sso|csrf|xsrf/i;
+
+  function isLoginUrl(urlString) {
+    try {
+      const u = new URL(urlString, location.href);
+      return LOGIN_URL_RE.test(u.pathname + u.hash);
+    } catch {
+      return false;
+    }
+  }
+
+  function isLoginPage() {
+    if (current?.video) return false;
+    const pwdInputs = [...document.querySelectorAll('input[type="password"]')].filter(visible);
+    if (pwdInputs.length > 0) return true;
+    if (isLoginUrl(location.href) && !findCourseItems().length) return true;
+    return false;
+  }
+
+  function getTokenCache() {
+    const cache = readJson(lGet, KEYS.tokenCache, null);
+    if (!cache || typeof cache !== 'object') return null;
+    const count = Object.keys(cache.localStorage || {}).length +
+      Object.keys(cache.sessionStorage || {}).length +
+      (cache.cookies || []).length +
+      (cache.rawToken ? 1 : 0);
+    return count > 0 ? { ...cache, count } : null;
+  }
+
+  function readCookies() {
+    if (!document.cookie) return [];
+    return document.cookie.split(';').map(item => {
+      const idx = item.indexOf('=');
+      if (idx <= 0) return null;
+      return { name: item.slice(0, idx).trim(), value: item.slice(idx + 1).trim() };
+    }).filter(Boolean);
+  }
+
+  function captureTokens(manual = false) {
+    const ls = {};
+    const ss = {};
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (!k || k.startsWith('VedioFaster.')) continue;
+        const v = localStorage.getItem(k);
+        if (v == null || v.length > 16384) continue;
+        if (AUTH_KEY_RE.test(k) || manual) ls[k] = v;
+      }
+    } catch { /* ignore */ }
+    try {
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const k = sessionStorage.key(i);
+        if (!k || k.startsWith('VedioFaster.')) continue;
+        const v = sessionStorage.getItem(k);
+        if (v == null || v.length > 16384) continue;
+        if (AUTH_KEY_RE.test(k) || manual) ss[k] = v;
+      }
+    } catch { /* ignore */ }
+    const cookies = readCookies();
+    const total = Object.keys(ls).length + Object.keys(ss).length + cookies.length;
+    if (!total) return 0;
+    const prev = getTokenCache();
+    const snapshot = {
+      updatedAt: Date.now(),
+      localStorage: ls,
+      sessionStorage: ss,
+      cookies,
+      ...(prev?.rawToken ? { rawToken: prev.rawToken } : {}),
+    };
+    lSet(KEYS.tokenCache, JSON.stringify(snapshot));
+    return total;
+  }
+
+  function applyTokenInput(rawInput) {
+    const text = (rawInput || '').trim();
+    if (!text) return 0;
+    const prev = getTokenCache() || { localStorage: {}, sessionStorage: {}, cookies: [] };
+    const ls = { ...(prev.localStorage || {}) };
+    const ss = { ...(prev.sessionStorage || {}) };
+    const cookies = [...(prev.cookies || [])];
+    let rawToken = prev.rawToken;
+    let applied = 0;
+
+    if (text.startsWith('{') && text.endsWith('}')) {
+      try {
+        const obj = JSON.parse(text);
+        if (obj.localStorage || obj.sessionStorage || obj.cookies) {
+          Object.assign(ls, obj.localStorage || {});
+          Object.assign(ss, obj.sessionStorage || {});
+          if (Array.isArray(obj.cookies)) {
+            for (const c of obj.cookies) {
+              if (c?.name) cookies.push({ name: String(c.name), value: String(c.value ?? '') });
             }
           }
+          applied = Object.keys(obj.localStorage || {}).length +
+            Object.keys(obj.sessionStorage || {}).length +
+            (Array.isArray(obj.cookies) ? obj.cookies.length : 0);
+        } else {
+          for (const [k, v] of Object.entries(obj)) {
+            ls[k] = typeof v === 'string' ? v : JSON.stringify(v);
+            applied++;
+          }
+        }
+      } catch { /* fallback below */ }
+    }
+
+    if (!applied && text.includes('=') && !/^Bearer\s/i.test(text)) {
+      const pairs = text.split(/[;\r\n]+/).map(s => s.trim()).filter(Boolean);
+      for (const pair of pairs) {
+        const idx = pair.indexOf('=');
+        if (idx > 0) {
+          const name = pair.slice(0, idx).trim();
+          const value = pair.slice(idx + 1).trim();
+          if (name) {
+            ls[name] = value;
+            cookies.push({ name, value });
+            applied++;
+          }
+        }
+      }
+    }
+
+    if (!applied) {
+      rawToken = text;
+      const existingAuthKeys = Object.keys(ls).filter(k => AUTH_KEY_RE.test(k));
+      const targets = existingAuthKeys.length ? existingAuthKeys : ['token', 'access_token', 'Authorization'];
+      for (const k of targets) ls[k] = text;
+      cookies.push({ name: 'token', value: text.replace(/^Bearer\s+/i, '') });
+      applied = targets.length;
+    }
+
+    const dedupCookies = [...new Map(cookies.map(c => [c.name, c])).values()];
+    lSet(KEYS.tokenCache, JSON.stringify({
+      updatedAt: Date.now(),
+      localStorage: ls,
+      sessionStorage: ss,
+      cookies: dedupCookies,
+      ...(rawToken ? { rawToken } : {}),
+    }));
+    return applied;
+  }
+
+  function writeCachedTokensToBrowser(cache) {
+    for (const [k, v] of Object.entries(cache.localStorage || {})) {
+      if (!k.startsWith('VedioFaster.')) lSet(k, String(v));
+    }
+    for (const [k, v] of Object.entries(cache.sessionStorage || {})) {
+      if (!k.startsWith('VedioFaster.')) sSet(k, String(v));
+    }
+    for (const c of cache.cookies || []) {
+      if (!c?.name) continue;
+      try {
+        document.cookie = `${c.name}=${c.value}; path=/; SameSite=Lax`;
+      } catch { /* ignore */ }
+    }
+  }
+
+  function restoreTokens(manual = false) {
+    const cache = getTokenCache();
+    if (!cache) return false;
+    const now = Date.now();
+    if (!manual) {
+      const guard = readJson(sGet, KEYS.tokenGuard, { count: 0, ts: 0 });
+      const recent = now - (guard.ts || 0) < 60000;
+      const count = recent ? (guard.count || 0) : 0;
+      if (count >= 2) {
+        show('缓存 Token 已失效 · 请重新登录或更新 Token');
+        return false;
+      }
+      sSet(KEYS.tokenGuard, JSON.stringify({ count: count + 1, ts: now }));
+    } else {
+      sSet(KEYS.tokenGuard, JSON.stringify({ count: 0, ts: now }));
+    }
+    writeCachedTokensToBrowser(cache);
+    const target = sGet(KEYS.lastActiveUrl) || sGet(KEYS.catalogUrl);
+    show('正在使用浏览器缓存 Token 登录');
+    if (target && target !== location.href && !isLoginUrl(target)) {
+      try {
+        const u = new URL(target, location.href);
+        if (u.origin === location.origin) {
+          location.assign(u.href);
+          return true;
+        }
+      } catch { /* fallback to reload */ }
+    }
+    location.reload();
+    return true;
+  }
+
+  // ---------- Universal DOM Structure Analyzer ----------
+  const COURSE_MENU_RE = /(?:必修|选修|拓展|专业|公需|通识|公开|专题|基础|进阶|选学|自选|必学|核心|推荐|全部课程|我的课程|课程列表|模块|阶段|章节|目录|学习任务|培训内容|微课|录播|直播|required|elective|optional|extended|module|course|chapter|category)/i;
+  const EXCLUDE_MENU_RE = /^(?:退出|注销|登出|登录|注册|首页|主页|返回|个人中心|我的信息|账号|密码|设置|消息|通知|公告|帮助|客服|反馈|下载|证书|打印|发票|订单|购物车|考试|测验|问卷|评价|论坛|讨论|问答|笔记|收藏|上一页|下一页|首页|尾页|logout|sign\s*out|login|profile|settings|help|prev|next|\d+)$/i;
+  const COMPLETED_RE = /(?:已完成|已学完|已修完|已通过|已结束|100(?:\.0+)?\s*%|completed|finished)/i;
+  const IN_PROGRESS_RE = /(?:学习中|进行中|继续学习|继续观看|未看完|in\s*progress|continue)/i;
+  const PENDING_RE = /(?:未学习|未开始|未完成|待学习|去学习|开始学习|未观看|0(?:\.0+)?\s*%|not\s*started|unwatched|pending)/i;
+  const STUDY_BTN_RE = /^(?:继续学习|开始学习|进入学习|去学习|学习|观看|播放|听课|立即学习|进入观看|study|learn|watch|play|start|continue)$/i;
+  const ENTRY_BTN_RE = /^(?:进入学习|开始学习|继续学习|去学习|进行中|进入课程|开始培训|enter\s*course|continue\s*learning|start\s*learning)$/i;
+  const RETURN_BTN_RE = /^(?:返回目录|返回课程|返回列表|返回培训|课程目录|back\s*to\s*(?:course|catalog|list))$/i;
+  const NEXT_PAGE_RE = /^(?:下一页|下页|next\s*page|next|>|›|»)$/i;
+
+  function progressRatio(el) {
+    const bar = el.querySelector('progress, [role="progressbar"], [aria-valuenow]');
+    if (bar) {
+      const now = Number(bar.getAttribute('aria-valuenow') ?? bar.value);
+      const max = Number(bar.getAttribute('aria-valuemax') ?? bar.max ?? 100);
+      if (Number.isFinite(now) && Number.isFinite(max) && max > 0) return now / max;
+    }
+    const text = normalize(el.innerText || el.textContent);
+    const pct = text.match(/(\d+(?:\.\d+)?)\s*%/);
+    if (pct) return Number(pct[1]) / 100;
+    return null;
+  }
+
+  function itemStatus(el) {
+    const text = normalize(el.innerText || el.textContent);
+    const ratio = progressRatio(el);
+    if (ratio !== null) {
+      if (ratio >= 0.999) return 'done';
+      if (ratio > 0) return 'in_progress';
+      return 'pending';
+    }
+    if (IN_PROGRESS_RE.test(text)) return 'in_progress';
+    if (PENDING_RE.test(text)) return 'pending';
+    if (COMPLETED_RE.test(text)) return 'done';
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (/(?:^|[-_\s])(completed|finished|learned|done|is-finished)(?:$|[-_\s])/i.test(cls)) return 'done';
+    return 'unknown';
+  }
+
+  function findActionInItem(item) {
+    const controls = [...item.querySelectorAll('button, a[href], input[type="button"], [role="button"]')]
+      .filter(el => !isDisabledControl(el));
+    const explicit = controls.find(el => {
+      const label = normalize(el.value || el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent);
+      return STUDY_BTN_RE.test(label);
+    });
+    if (explicit) return explicit;
+    const sameOriginLink = controls.find(el =>
+      el.matches('a[href]') && el.origin === location.origin && el.getAttribute('href') !== '#' &&
+      !el.matches('[download]'));
+    if (sameOriginLink) return sameOriginLink;
+    if (controls.length === 1) return controls[0];
+    if (item.matches('a[href], button, [role="button"], [tabindex]') && !isDisabledControl(item)) return item;
+    if (typeof item.onclick === 'function' || item.hasAttribute('onclick')) return item;
+    return null;
+  }
+
+  function findCourseItems(root = document) {
+    const raw = [
+      ...root.querySelectorAll('tbody tr, tr[id*="row"], tr'),
+      ...root.querySelectorAll('[role="listitem"], [role="treeitem"], [class*="course"], [class*="lesson"], [class*="chapter"], [class*="video-item"], [class*="study-item"], [class*="card"], article, li'),
+    ];
+    const seen = new Set();
+    const candidates = [];
+    for (const el of raw) {
+      if (seen.has(el) || !visible(el)) continue;
+      if (el.localName === 'tr' && el.closest('thead')) continue;
+      if (el.localName === 'tr' && !el.querySelector('td')) continue;
+      if (el.closest('[role="tablist"], .nav-tabs, .el-tabs__nav, .ant-tabs-nav-list, .layui-tab-title')) continue;
+      seen.add(el);
+      const status = itemStatus(el);
+      const action = findActionInItem(el);
+      const text = normalize(el.innerText || el.textContent);
+      if (!text || text.length > 500) continue;
+      if (status !== 'unknown' || (action && STUDY_BTN_RE.test(normalize(action.value || action.textContent)))) {
+        candidates.push({ el, status, action, text });
+      }
+    }
+    // Keep leaf-most items (exclude ancestor wrappers containing other matched items)
+    const set = new Set(candidates.map(c => c.el));
+    return candidates.filter(c => {
+      for (const other of set) {
+        if (other !== c.el && c.el.contains(other)) return false;
+      }
+      return true;
+    });
+  }
+
+  function lessonSignature(item) {
+    const action = item.action;
+    const href = action?.getAttribute?.('href') || '';
+    const onclick = action?.getAttribute?.('onclick') || '';
+    const id = item.el.id || item.el.getAttribute('data-id') || '';
+    const title = item.text.replace(/(?:学习中|未学习|已完成|已学完|继续学习|开始学习|学习|\d+(?:\.\d+)?%)/g, '').trim().slice(0, 60);
+    return `${id}|${href}|${onclick}|${title}`;
+  }
+
+  function tabSignature(tab, index) {
+    const label = normalize(tab.getAttribute('aria-label') || tab.textContent);
+    const keyPart = tab.getAttribute('href') || tab.getAttribute('aria-controls') ||
+      tab.getAttribute('data-tab') || tab.getAttribute('data-key') || tab.id || String(index);
+    return `${label}|${keyPart}`;
+  }
+
+  function extractTabItems(container) {
+    const directTabs = [...container.querySelectorAll(':scope > [role="tab"], :scope > a, :scope > button, :scope > .el-tabs__item, :scope > .ant-tabs-tab, :scope > li')];
+    const items = [];
+    for (const node of directTabs) {
+      if (!visible(node)) continue;
+      let clickable = node;
+      if (node.localName === 'li') {
+        const inner = node.querySelector(':scope > a, :scope > button, :scope > [role="tab"], :scope > span');
+        if (inner && visible(inner)) clickable = inner;
+      }
+      if (isDisabledControl(clickable)) continue;
+      const label = normalize(clickable.getAttribute('aria-label') || clickable.textContent);
+      if (!label || label.length > 24 || EXCLUDE_MENU_RE.test(label)) continue;
+      if (clickable.matches('a[href]') && clickable.origin !== location.origin) continue;
+      items.push({ el: clickable, wrapper: node, label, active: isActiveElement(clickable) || isActiveElement(node) });
+    }
+    return items;
+  }
+
+  function findSiblingTabGroup() {
+    const containers = new Set([
+      ...document.querySelectorAll('[role="tablist"], .nav-tabs, .nav-pills, .el-tabs__nav, .ant-tabs-nav-list, .layui-tab-title, .tabs, .tab-nav, .tab-header, .tab-list, .ivu-tabs-nav, .van-tabs__nav'),
+      ...document.querySelectorAll('nav, ul, ol, [class*="tab"], [class*="menu"], [class*="nav"]'),
+    ]);
+
+    let best = null;
+    for (const container of containers) {
+      if (!visible(container)) continue;
+      const items = extractTabItems(container);
+      if (items.length < 2 || items.length > 20) continue;
+      const courseMatches = items.filter(it => COURSE_MENU_RE.test(it.label)).length;
+      const hasActive = items.some(it => it.active);
+      const isSemanticTablist = container.matches('[role="tablist"], .nav-tabs, .el-tabs__nav, .ant-tabs-nav-list, .layui-tab-title, .tabs, .tab-nav, .tab-header, .tab-list');
+
+      if (!isSemanticTablist && courseMatches < 2 && !(courseMatches >= 1 && hasActive)) continue;
+
+      let score = items.length;
+      if (isSemanticTablist) score += 20;
+      if (hasActive) score += 15;
+      score += courseMatches * 25;
+
+      const tabs = items.map((it, idx) => ({ ...it, signature: tabSignature(it.el, idx) }));
+      if (!best || score > best.score) {
+        best = { container, tabs, score, courseMatches };
+      }
+    }
+    return best;
+  }
+
+  function findPaginationNext() {
+    const controls = [...document.querySelectorAll('a, button, [role="button"], li')].filter(el => !isDisabledControl(el));
+    return controls.find(el => {
+      const label = normalize(el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent);
+      return NEXT_PAGE_RE.test(label) && !el.closest('[role="tablist"]');
+    });
+  }
+
+  function findReturnToCatalogControl() {
+    const controls = [...document.querySelectorAll('a[href], button, [role="button"]')].filter(el => !isDisabledControl(el));
+    return controls.find(el => {
+      if (el.matches('a[href]') && el.origin !== location.origin) return false;
+      const label = normalize(el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent);
+      return RETURN_BTN_RE.test(label);
+    });
+  }
+
+  function findPortalEntry() {
+    const controls = [...document.querySelectorAll('a[href], button, [role="button"]')].filter(el => {
+      if (isDisabledControl(el)) return false;
+      if (el.matches('a[href]') && (el.origin !== location.origin || el.getAttribute('href') === '#')) return false;
+      const label = normalize(el.value || el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent);
+      return ENTRY_BTN_RE.test(label);
+    });
+    return controls.length === 1 ? controls[0] : null;
+  }
+
+  function markOpening() {
+    opening = true;
+    setTimeout(() => { opening = false; }, 4500);
+  }
+
+  function openSameTab(control) {
+    const nativeOpen = window.open;
+    const restore = () => {
+      if (window.open === sameTabOpen) window.open = nativeOpen;
+    };
+    function sameTabOpen(url, ...options) {
+      const destination = new URL(url || 'about:blank', location.href);
+      if (destination.origin !== location.origin) {
+        return nativeOpen.call(window, url, ...options);
+      }
+      restore();
+      if (!enabled) return window;
+      location.assign(destination.href);
+      return window;
+    }
+    window.open = sameTabOpen;
+    setTimeout(restore, 4000);
+    const prevTarget = control.matches?.('a[href]') ? control.getAttribute('target') : null;
+    if (prevTarget && prevTarget.toLowerCase() === '_blank' && control.origin === location.origin) {
+      control.setAttribute('target', '_self');
+      setTimeout(() => control.setAttribute('target', prevTarget), 500);
+    }
+    control.click();
+  }
+
+  // ---------- Universal Controller ----------
+  const pageLoadedAt = Date.now();
+  let opening = false;
+  let pendingFinish = false;
+  let tabSwitchUntil = 0;
+  let lastKeepAliveAt = Date.now();
+  let keepAliveInFlight = false;
+  let lastVideoTime = -1;
+  let lastVideoProgressAt = Date.now();
+  let retryTimer;
+
+  function maybeKeepAlive(video) {
+    const cfg = getConfig();
+    const intervalMs = cfg.keepAliveMs || (cfg.keepAliveMinutes > 0 ? cfg.keepAliveMinutes * 60 * 1000 : 0);
+    if (!enabled || !intervalMs || keepAliveInFlight) return;
+    if (Date.now() - lastKeepAliveAt < intervalMs) return;
+    lastKeepAliveAt = Date.now();
+
+    if (video && !video.ended) {
+      keepAliveInFlight = true;
+      const urls = [location.href];
+      const cat = sGet(KEYS.catalogUrl);
+      if (cat && cat !== location.href) {
+        try {
+          if (new URL(cat, location.href).origin === location.origin) urls.push(cat);
+        } catch { /* ignore */ }
+      }
+      Promise.all(urls.map(u => fetch(u, { credentials: 'include', cache: 'no-store' })))
+        .then(responses => {
+          const expired = responses.some(r => r.status === 401 || r.status === 403 || (r.redirected && isLoginUrl(r.url)));
+          if (expired) {
+            if (cfg.autoTokenLogin && restoreTokens(false)) return;
+            show('会话可能已超时 · 请刷新或使用 Token 登录');
+          } else {
+            captureTokens(false);
+          }
+        })
+        .catch(() => { /* network hiccup; stall detector handles persistent failure */ })
+        .finally(() => { keepAliveInFlight = false; });
+    } else if (!isLoginPage()) {
+      show('定时刷新页面以保持登录状态');
+      location.reload();
+    }
+  }
+
+  function checkVideoStall(video) {
+    if (!enabled || !video || video.paused || video.ended || video.seeking) {
+      lastVideoProgressAt = Date.now();
+      return;
+    }
+    const cfg = getConfig();
+    const t = video.currentTime;
+    if (t !== lastVideoTime) {
+      lastVideoTime = t;
+      lastVideoProgressAt = Date.now();
+      return;
+    }
+    const stallMs = (cfg.stallTimeoutSec || 90) * 1000;
+    if (Date.now() - lastVideoProgressAt > stallMs) {
+      lastVideoProgressAt = Date.now();
+      show('检测到播放卡顿超时 · 正在自动刷新恢复');
+      location.reload();
+    }
+  }
+
+  function shouldShowPanelInitially() {
+    if (enabled || current?.video) return true;
+    if (getTokenCache()) return true;
+    if (findCourseItems().length > 0) return true;
+    const tabs = findSiblingTabGroup();
+    if (tabs && tabs.courseMatches >= 2) return true;
+    if (findPortalEntry()) return true;
+    if (isLoginPage() && (sGet(KEYS.catalogUrl) || sGet(KEYS.lastActiveUrl))) return true;
+    return false;
+  }
+
+  function findInlineNextLesson(video) {
+    const items = findCourseItems();
+    if (!items.length) return null;
+    const activeIdx = items.findIndex(it => isActiveElement(it.el) || isActiveElement(it.action));
+    const pending = items.filter((it, idx) =>
+      idx !== activeIdx && (it.status === 'in_progress' || it.status === 'pending') && it.action);
+    if (pending.length) {
+      return pending.find(it => it.status === 'in_progress') || pending[0];
+    }
+    if (activeIdx >= 0 && activeIdx + 1 < items.length) {
+      const nextItem = items[activeIdx + 1];
+      if (nextItem.status !== 'done' && nextItem.action) return nextItem;
+    }
+    return null;
+  }
+
+  function switchToNextSiblingTab(tabGroup) {
+    if (!tabGroup || !tabGroup.tabs.length) return false;
+    const visited = new Set(readJson(sGet, KEYS.visitedTabs, []));
+    const active = tabGroup.tabs.find(t => t.active) ||
+      tabGroup.tabs.find(t => t.signature === sGet(KEYS.activeTab));
+    if (active) visited.add(active.signature);
+    sSet(KEYS.visitedTabs, JSON.stringify([...visited]));
+
+    const nextTab = tabGroup.tabs.find(t => !visited.has(t.signature));
+    if (!nextTab) return false;
+
+    sSet(KEYS.activeTab, nextTab.signature);
+    sSet(KEYS.retryReload, '0');
+    tabSwitchUntil = Date.now() + (getConfig().tabSettleMs || 1200);
+    show(`当前菜单已学完 · 切换至「${nextTab.label}」`);
+    openSameTab(nextTab.el);
+    return true;
+  }
+
+  site = {
+    onToggle(active) {
+      if (active) {
+        sSet(KEYS.visitedTabs, '[]');
+        sSet(KEYS.retryReload, '0');
+        sSet(KEYS.tokenGuard, null);
+        lastKeepAliveAt = Date.now();
+        opening = false;
+      } else {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
+    },
+    onPlaying(video) {
+      opening = false;
+      lastVideoTime = video.currentTime;
+      lastVideoProgressAt = Date.now();
+      sSet(KEYS.lastActiveUrl, location.href);
+      captureTokens(false);
+    },
+    onTick(video) {
+      if (!view && shouldShowPanelInitially()) {
+        show(enabled ? '正在识别页面结构' : '就绪 · 点击开始连播');
+      }
+      if (!isLoginPage() && (enabled || current?.video)) {
+        sSet(KEYS.lastActiveUrl, location.href);
+      }
+      if (enabled) {
+        maybeKeepAlive(video);
+        checkVideoStall(video);
+      }
+    },
+    enter() {
+      if (opening || Date.now() < tabSwitchUntil) return;
+
+      if (isLoginPage()) {
+        const cfg = getConfig();
+        if (enabled && cfg.autoTokenLogin && getTokenCache()) {
+          if (restoreTokens(false)) return;
+        }
+        if (enabled || getTokenCache() || sGet(KEYS.catalogUrl)) {
+          show(getTokenCache() ? '检测到登录页 · 可点击「Token 登录」' : '请先登录，登录后将自动继续');
+        }
+        return;
+      }
+
+      if (!enabled) {
+        if (!view && shouldShowPanelInitially()) {
+          show('已识别课程页面 · 点击开始连播');
+        }
+        return;
+      }
+
+      captureTokens(false);
+      sSet(KEYS.lastActiveUrl, location.href);
+
+      const tabGroup = findSiblingTabGroup();
+      // If returning to an SPA catalog URL, restore the previously active tab if not yet exhausted
+      const savedTabSig = sGet(KEYS.activeTab);
+      if (tabGroup && savedTabSig) {
+        const visited = new Set(readJson(sGet, KEYS.visitedTabs, []));
+        const savedTab = tabGroup.tabs.find(t => t.signature === savedTabSig);
+        if (savedTab && !savedTab.active && !visited.has(savedTab.signature)) {
+          tabSwitchUntil = Date.now() + (getConfig().tabSettleMs || 1200);
+          show(`正在恢复菜单「${savedTab.label}」`);
+          openSameTab(savedTab.el);
           return;
         }
-        const rows = [...document.querySelectorAll('tr[id^="tableDataGrid_datagrid-row-"]')];
-        const pending = rows.filter(row => visible(row) && /学习中|未学习/.test(row.innerText));
-        const row = pending.find(item => item.innerText.includes('学习中')) || pending[0];
-        const control = [...(row?.querySelectorAll('button.studyBtn') || [])]
-          .find(button => visible(button) && !button.matches(':disabled, [aria-disabled="true"]') &&
-            (button.value || button.textContent).trim() === '学习');
-        if (control) {
-          opening = true;
+      }
+
+      const items = findCourseItems();
+      if (items.length > 0) {
+        const pending = items.filter(it => it.status === 'in_progress' || it.status === 'pending');
+        const chosen = pending.find(it => it.status === 'in_progress') || pending[0];
+        if (chosen && chosen.action) {
+          const sig = lessonSignature(chosen);
+          const lastSig = sGet(KEYS.completedLesson);
+          const lastAt = Number(sGet(KEYS.completedAt) || 0);
+          if (lastSig && sig === lastSig && Date.now() - lastAt < 120000) {
+            const retries = Number(sGet(KEYS.retryReload) || 0);
+            if (retries < 3) {
+              if (!retryTimer) {
+                show(`等待平台更新进度 · 即将自动刷新 (${retries + 1}/3)`);
+                retryTimer = setTimeout(() => {
+                  retryTimer = undefined;
+                  sSet(KEYS.retryReload, String(retries + 1));
+                  if (enabled) location.reload();
+                }, 6000);
+              }
+              return;
+            }
+            // After 3 retries, try another pending item if one exists
+            const alt = pending.find(it => lessonSignature(it) !== lastSig && it.action);
+            if (!alt) {
+              show('平台进度暂未更新 · 已暂停等待手动确认');
+              return;
+            }
+            markOpening();
+            sSet(KEYS.catalogUrl, location.href);
+            sSet(KEYS.completedLesson, lessonSignature(alt));
+            sSet(KEYS.retryReload, '0');
+            show('正在打开下一门待学习课程');
+            openSameTab(alt.action);
+            return;
+          }
+          markOpening();
+          sSet(KEYS.catalogUrl, location.href);
+          if (tabGroup) {
+            const activeTab = tabGroup.tabs.find(t => t.active);
+            if (activeTab) sSet(KEYS.activeTab, activeTab.signature);
+          }
+          sSet(KEYS.completedLesson, sig);
+          sSet(KEYS.retryReload, '0');
           show('正在打开待学习课程');
-          openInTab(control, '/staff/showvideo');
-        } else {
-          show(rows.length ? '当前目录没有可自动打开的待学习课程' : '等待平台加载课程目录');
+          openSameTab(chosen.action);
+          return;
         }
-      },
-      finish() {
-        const training = query.get('gongingTrainingSID');
-        const lesson = query.get('staffCourseProgressSID');
-        if (!training || !lesson) return false;
-        if (pendingFinish) return true;
-        pendingFinish = true;
-        const playerUrl = location.href;
-        sessionStorage.setItem(lastKey, lesson);
-        show('已播完 · 等待平台保存进度');
-        setTimeout(() => {
-          pendingFinish = false;
-          if (!enabled || location.href !== playerUrl) return;
-          const catalogUrl = new URL('/Staff/DetailStaffProgress', location.origin);
-          catalogUrl.searchParams.set('trainingSID', training);
-          location.assign(catalogUrl.href);
-        }, 4500);
+
+        // All visible items on this page are done -> try pagination next, then sibling tabs!
+        const nextPage = findPaginationNext();
+        if (nextPage) {
+          tabSwitchUntil = Date.now() + (getConfig().tabSettleMs || 1200);
+          show('当前页已学完 · 翻到下一页');
+          openSameTab(nextPage);
+          return;
+        }
+
+        if (tabGroup && switchToNextSiblingTab(tabGroup)) return;
+
+        show(tabGroup ? '全部菜单课程已学完' : '当前目录课程已全部学完');
+        return;
+      }
+
+      // No course items yet — allow brief initial settle time before switching tabs or hub entry
+      if (Date.now() - pageLoadedAt < (getConfig().tabSettleMs || 1200)) {
+        show('正在等待页面加载课程目录');
+        return;
+      }
+
+      const entry = findPortalEntry();
+      if (entry) {
+        markOpening();
+        show(`正在进入「${normalize(entry.value || entry.textContent)}」`);
+        openSameTab(entry);
+        return;
+      }
+
+      if (tabGroup && switchToNextSiblingTab(tabGroup)) return;
+
+      show('等待课程目录或播放器');
+    },
+    finish(video) {
+      // 1. Check for inline playlist / chapter list on the same page
+      const inlineNext = findInlineNextLesson(video);
+      if (inlineNext) {
+        sSet(KEYS.completedLesson, lessonSignature(inlineNext));
+        sSet(KEYS.completedAt, String(Date.now()));
+        show('本节已播完 · 打开目录中下一节');
+        openSameTab(inlineNext.action);
         return true;
+      }
+
+      // 2. Check if there is a sibling tab right on the same page with more courses
+      const tabGroup = findSiblingTabGroup();
+      if (tabGroup && !sGet(KEYS.catalogUrl) && switchToNextSiblingTab(tabGroup)) {
+        return true;
+      }
+
+      // 3. Return to saved catalog URL or click visible "返回目录" button
+      const catalogUrl = sGet(KEYS.catalogUrl);
+      const returnBtn = findReturnToCatalogControl();
+      if (!catalogUrl && !returnBtn) return false;
+      if (pendingFinish) return true;
+      pendingFinish = true;
+      const playerUrl = location.href;
+      sSet(KEYS.completedAt, String(Date.now()));
+      show('已播完 · 等待平台保存进度后返回目录');
+      setTimeout(() => {
+        pendingFinish = false;
+        if (!enabled || location.href !== playerUrl) return;
+        if (catalogUrl && catalogUrl !== location.href) {
+          location.assign(catalogUrl);
+        } else if (returnBtn) {
+          openSameTab(returnBtn);
+        }
+      }, getConfig().finishDelayMs || 4000);
+      return true;
+    },
+    onPause(video) {
+      let resumed = false;
+      const reset = () => { resumed = false; };
+      window.addEventListener('focus', reset);
+      return {
+        detach: () => window.removeEventListener('focus', reset),
+        resume() {
+          if (!enabled || resumed || !video.paused || video.ended || video.seeking || document.hasFocus()) return;
+          resumed = true;
+          video.play().catch(() => {
+            if (enabled) show('后台播放已暂停 · 请返回播放器');
+          });
+        },
+      };
+    },
+    panelApi: {
+      getConfig,
+      saveConfig,
+      getTokenSummary() {
+        const cache = getTokenCache();
+        if (!cache) return '未缓存';
+        return `已缓存 ${cache.count} 项`;
       },
-      onPause(video) {
-        let resumed = false;
-        const reset = () => { resumed = false; };
-        window.addEventListener('focus', reset);
-        return {
-          detach: () => window.removeEventListener('focus', reset),
-          resume() {
-            if (!enabled || resumed || !video.paused || video.ended || video.seeking || document.hasFocus()) return;
-            resumed = true;
-            video.play().catch(() => {
-              if (enabled) show('后台播放已暂停 · 请返回播放器');
-            });
-          },
-        };
+      captureNow() {
+        const count = captureTokens(true);
+        show(count ? `已缓存当前站点 ${count} 项 Token` : '当前页面未检测到可读取的 Token/Cookie');
+        return count;
       },
-    };
-  }
+      loginWithToken(rawInput) {
+        if (rawInput && rawInput.trim()) {
+          const applied = applyTokenInput(rawInput);
+          if (!applied) {
+            show('Token 格式无法识别');
+            return false;
+          }
+        }
+        if (!getTokenCache()) {
+          show('尚无缓存 Token · 请先登录后缓存或粘贴 Token');
+          return false;
+        }
+        return restoreTokens(true);
+      },
+    },
+  };
 
   playerRoots = video => {
     const roots = [];
@@ -302,7 +1005,7 @@
     return videos;
   };
 
-  enhancedView = toggle => {
+  enhancedView = (toggle, api) => {
     const host = document.createElement('div');
     host.lang = 'zh-Hans';
     const root = host.attachShadow({ mode: 'open' });
@@ -323,7 +1026,7 @@
         --border: oklch(0.87 0.021 169);
         --default: oklch(0.94 0.016 169);
         box-sizing: border-box;
-        width: min(264px, calc(100vw - 32px));
+        width: min(284px, calc(100vw - 32px));
         color: var(--foreground);
         background: var(--surface);
         border: 1px solid var(--border);
@@ -345,12 +1048,13 @@
           --default: oklch(0.32 0.026 169);
         }
       }
-      header { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; }
-      svg { width: 20px; height: 20px; color: var(--accent); }
+      header { display: flex; align-items: center; gap: 6px; font-size: 15px; font-weight: 600; }
+      header svg { width: 20px; height: 20px; color: var(--accent); flex-shrink: 0; }
+      .header-actions { display: flex; align-items: center; gap: 4px; margin-inline-start: auto; }
       p { margin: 8px 0 12px; color: var(--muted); }
       button {
         width: 100%;
-        min-height: 44px;
+        min-height: 40px;
         padding: 8px 12px;
         border: 0;
         border-radius: 12px;
@@ -360,60 +1064,180 @@
         font-weight: 600;
         cursor: pointer;
       }
-      button[aria-pressed="true"] { background: var(--default); color: var(--foreground); }
+      button[aria-pressed="true"], button.secondary { background: var(--default); color: var(--foreground); }
+      button.secondary { min-height: 34px; font-size: 12px; font-weight: 500; border-radius: 10px; }
       button:hover { box-shadow: inset 0 0 0 1px currentColor; }
-      button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-      .collapse {
+      button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      .icon-btn {
         display: grid;
         place-items: center;
-        margin-inline-start: auto;
-        width: 32px;
-        min-height: 32px;
+        width: 30px;
+        min-height: 30px;
         padding: 0;
         border-radius: 8px;
         color: var(--foreground);
         background: transparent;
       }
-      .collapse svg { width: 16px; height: 16px; color: currentColor; }
+      .icon-btn svg { width: 16px; height: 16px; color: currentColor; }
       .collapse[aria-expanded="false"] svg { transform: rotate(180deg); }
-      .panel:has([aria-expanded="false"]) { width: auto; padding: 8px 12px; }
+      .panel:has(.collapse[aria-expanded="false"]) { width: auto; padding: 8px 12px; }
+      .settings {
+        margin-top: 12px;
+        padding-top: 12px;
+        border-top: 1px solid var(--border);
+        display: grid;
+        gap: 8px;
+      }
+      .settings[hidden] { display: none; }
+      .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+      .row label { color: var(--muted); }
+      select, input[type="text"] {
+        box-sizing: border-box;
+        padding: 5px 8px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--surface);
+        color: var(--foreground);
+        font: inherit;
+        font-size: 12px;
+      }
+      input[type="text"] { width: 100%; }
+      .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+      .check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
+      .check input { margin: 0; accent-color: var(--accent); }
+      .hint { font-size: 11px; color: var(--muted); }
     `;
+    const makeSvg = d => {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('aria-hidden', 'true');
+      const path = document.createElementNS(svg.namespaceURI, 'path');
+      path.setAttribute('d', d);
+      path.setAttribute('fill', 'none');
+      path.setAttribute('stroke', 'currentColor');
+      path.setAttribute('stroke-width', '1.75');
+      path.setAttribute('stroke-linecap', 'round');
+      path.setAttribute('stroke-linejoin', 'round');
+      svg.append(path);
+      return svg;
+    };
+
     const panel = document.createElement('section');
     panel.className = 'panel';
     panel.setAttribute('aria-label', '视频连播');
+
     const header = document.createElement('header');
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('aria-hidden', 'true');
-    const icon = document.createElementNS(svg.namespaceURI, 'path');
-    icon.setAttribute('d', 'M5 5.5 15 12 5 18.5z M19 5v14');
-    icon.setAttribute('fill', 'none');
-    icon.setAttribute('stroke', 'currentColor');
-    icon.setAttribute('stroke-width', '1.75');
-    icon.setAttribute('stroke-linecap', 'round');
-    icon.setAttribute('stroke-linejoin', 'round');
-    svg.append(icon);
-    header.append(svg, '视频连播');
+    const actions = document.createElement('div');
+    actions.className = 'header-actions';
+
+    const settingsBtn = document.createElement('button');
+    settingsBtn.type = 'button';
+    settingsBtn.className = 'icon-btn';
+    settingsBtn.setAttribute('aria-label', '保活与 Token 设置');
+    settingsBtn.setAttribute('aria-expanded', 'false');
+    settingsBtn.append(makeSvg('M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm7.4-3a7.4 7.4 0 0 0-.1-1.3l2-1.5-2-3.4-2.3.9a7.4 7.4 0 0 0-2.2-1.3L14.4 3h-4.8l-.4 2.4a7.4 7.4 0 0 0-2.2 1.3l-2.3-.9-2 3.4 2 1.5a7.4 7.4 0 0 0 0 2.6l-2 1.5 2 3.4 2.3-.9a7.4 7.4 0 0 0 2.2 1.3l.4 2.4h4.8l.4-2.4a7.4 7.4 0 0 0 2.2-1.3l2.3.9 2-3.4-2-1.5c.1-.4.1-.9.1-1.3Z'));
+
+    const collapse = document.createElement('button');
+    collapse.type = 'button';
+    collapse.className = 'icon-btn collapse';
+    collapse.setAttribute('aria-label', '收起连播面板');
+    collapse.setAttribute('aria-expanded', 'true');
+    collapse.append(makeSvg('m6 9 6 6 6-6'));
+
+    actions.append(settingsBtn, collapse);
+    header.append(makeSvg('M5 5.5 15 12 5 18.5z M19 5v14'), '视频连播', actions);
+
     const status = document.createElement('p');
     status.setAttribute('role', 'status');
+
     const button = document.createElement('button');
     button.type = 'button';
     button.addEventListener('click', toggle);
+
+    const settings = document.createElement('div');
+    settings.className = 'settings';
+    settings.hidden = true;
+
+    const refreshRow = document.createElement('div');
+    refreshRow.className = 'row';
+    const refreshLabel = document.createElement('label');
+    refreshLabel.textContent = '定时保活刷新';
+    const refreshSelect = document.createElement('select');
+    refreshSelect.setAttribute('aria-label', '定时保活刷新间隔');
+    for (const [val, text] of [['0', '关闭'], ['5', '5 分钟'], ['10', '10 分钟'], ['15', '15 分钟'], ['30', '30 分钟']]) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = text;
+      refreshSelect.append(opt);
+    }
+    const cfg = api?.getConfig?.() || DEFAULT_CONFIG;
+    refreshSelect.value = String(cfg.keepAliveMinutes ?? 10);
+    refreshSelect.addEventListener('change', () => {
+      api?.saveConfig?.({ keepAliveMinutes: Number(refreshSelect.value) });
+    });
+    refreshRow.append(refreshLabel, refreshSelect);
+
+    const autoLoginLabel = document.createElement('label');
+    autoLoginLabel.className = 'check';
+    const autoLoginCheck = document.createElement('input');
+    autoLoginCheck.type = 'checkbox';
+    autoLoginCheck.checked = cfg.autoTokenLogin !== false;
+    autoLoginCheck.addEventListener('change', () => {
+      api?.saveConfig?.({ autoTokenLogin: autoLoginCheck.checked });
+    });
+    autoLoginLabel.append(autoLoginCheck, '超时掉线时自动用缓存 Token 登录');
+
+    const tokenMeta = document.createElement('div');
+    tokenMeta.className = 'hint';
+
+    const tokenInput = document.createElement('input');
+    tokenInput.type = 'text';
+    tokenInput.placeholder = '粘贴 Token / Cookie / JSON（留空用已缓存）';
+    tokenInput.setAttribute('aria-label', '手动输入 Token');
+
+    const btnGrid = document.createElement('div');
+    btnGrid.className = 'btn-grid';
+    const cacheBtn = document.createElement('button');
+    cacheBtn.type = 'button';
+    cacheBtn.className = 'secondary';
+    cacheBtn.textContent = '缓存当前 Token';
+    cacheBtn.addEventListener('click', () => {
+      api?.captureNow?.();
+      tokenMeta.textContent = `Token 缓存：${api?.getTokenSummary?.() || '未缓存'}`;
+    });
+
+    const loginBtn = document.createElement('button');
+    loginBtn.type = 'button';
+    loginBtn.className = 'secondary';
+    loginBtn.textContent = 'Token 登录';
+    loginBtn.addEventListener('click', () => {
+      api?.loginWithToken?.(tokenInput.value);
+      tokenMeta.textContent = `Token 缓存：${api?.getTokenSummary?.() || '未缓存'}`;
+    });
+    btnGrid.append(cacheBtn, loginBtn);
+
+    settings.append(refreshRow, autoLoginLabel, tokenMeta, tokenInput, btnGrid);
+
     const controls = document.createElement('div');
-    controls.append(status, button);
-    const collapse = button.cloneNode(false);
-    collapse.className = 'collapse';
-    collapse.setAttribute('aria-label', '收起连播面板');
-    collapse.setAttribute('aria-expanded', 'true');
-    const caret = svg.cloneNode(true);
-    caret.firstElementChild.setAttribute('d', 'm6 9 6 6 6-6');
-    collapse.append(caret);
+    controls.append(status, button, settings);
+
+    settingsBtn.addEventListener('click', () => {
+      if (controls.hidden) {
+        controls.hidden = false;
+        collapse.setAttribute('aria-expanded', 'true');
+        collapse.setAttribute('aria-label', '收起连播面板');
+      }
+      settings.hidden = !settings.hidden;
+      settingsBtn.setAttribute('aria-expanded', String(!settings.hidden));
+      tokenMeta.textContent = `Token 缓存：${api?.getTokenSummary?.() || '未缓存'}`;
+    });
+
     collapse.addEventListener('click', () => {
       controls.hidden = !controls.hidden;
       collapse.setAttribute('aria-expanded', String(!controls.hidden));
       collapse.setAttribute('aria-label', controls.hidden ? '展开连播面板' : '收起连播面板');
     });
-    header.append(collapse);
+
     panel.append(header, controls);
     root.append(style, panel);
     document.body.append(host);
@@ -421,6 +1245,9 @@
       status.textContent = message;
       button.textContent = active ? '停止连播' : '开始连播';
       button.setAttribute('aria-pressed', String(active));
+      if (!settings.hidden) {
+        tokenMeta.textContent = `Token 缓存：${api?.getTokenSummary?.() || '未缓存'}`;
+      }
     } };
   };
   // END OPTIONAL

@@ -25,22 +25,30 @@ export async function run(browser) {
   const basic = source.replace(/  \/\/ BEGIN OPTIONAL[\s\S]*?  \/\/ END OPTIONAL\r?\n/, '');
   const lines = value => value.trimEnd().split(/\r?\n/).length;
   assert.ok(lines(basic) * 2 <= lines(source));
+  // Ensure no hardcoded third-party training domain remains
+  assert.equal(source.includes('kwstudy.neea.edu.cn'), false, 'Should not hardcode any target website hostname');
+
   const short = wave(240);
   const long = wave(3800);
   const video = url => `<video muted controls width="240" height="120" src="${url}"></video>`;
   const host = 'https://video-fixture.test';
   const reports = [];
 
-  async function fixture(script, html, test, { origin = host, path = '/', pages = {} } = {}) {
+  async function fixture(script, html, test, { origin = host, path = '/', pages = {}, onRequest } = {}) {
     const page = await browser.newPage();
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     try {
-      await page.route(`${origin}/**`, route => route.fulfill({
-        contentType: 'text/html; charset=utf-8',
-        body: '<meta name="viewport" content="width=device-width, initial-scale=1">' +
-          (pages[new URL(route.request().url()).pathname] ?? html),
-      }));
+      await page.route(`${origin}/**`, route => {
+        onRequest?.(route.request());
+        const reqUrl = new URL(route.request().url());
+        const body = pages[reqUrl.pathname] ?? html;
+        route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+            (typeof body === 'function' ? body(reqUrl) : body),
+        });
+      });
       await page.addInitScript({
         content: `if (window === window.top) addEventListener("DOMContentLoaded", () => {\n${script}\n});`,
       });
@@ -111,42 +119,194 @@ export async function run(browser) {
     }, { pages: { '/player': video(short) } });
   reports.push('同源 iframe 及父页面下一集按钮');
 
-  const catalog = '/Staff/DetailStaffProgress';
-  const lesson = id => `/Staff/ShowVideo/?staffCourseProgressSID=${id}&gongingTrainingSID=demo`;
-  function row(id, status) {
-    return `<tr id="tableDataGrid_datagrid-row-${id}"><td>${status}</td>
-      <td><button class="studyBtn" onclick="window.open('${lesson(id)}')">学习</button></td></tr>`;
-  }
-  await fixture(source, '<a href="/Staff/Index">模拟登录</a>', async page => {
-    await page.getByText('登录后查找培训课程', { exact: true }).waitFor();
+  // 1. Universal multi-tab course catalog (必修课 -> 选修课 -> 拓展课 -> 全部学完) on a generic domain
+  await fixture(source, '', async page => {
+    await page.evaluate(() => {
+      localStorage.setItem('VedioFaster.config', JSON.stringify({
+        keepAliveMinutes: 10,
+        autoTokenLogin: true,
+        finishDelayMs: 300,
+        tabSettleMs: 300,
+      }));
+    });
     await page.getByRole('button', { name: '开始连播' }).click();
-    await page.getByRole('link', { name: '模拟登录' }).click();
-    await page.waitForURL(url => url.searchParams.get('staffCourseProgressSID') === 'first');
-    await page.waitForURL(url => url.searchParams.get('staffCourseProgressSID') === 'next');
-    await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+    await page.waitForURL(url => url.pathname === '/watch' && url.searchParams.get('id') === 'req-1');
+    await page.waitForURL(url => url.pathname === '/watch' && url.searchParams.get('id') === 'elec-1');
+    await page.waitForURL(url => url.pathname === '/watch' && url.searchParams.get('id') === 'ext-1');
+    await page.getByText('全部菜单课程已学完', { exact: true }).waitFor({ timeout: 15000 });
     assert.equal(page.context().pages().length, 1);
   }, {
-    origin: 'https://kwstudy.neea.edu.cn',
-    path: '/Home/Index',
+    origin: 'https://course-platform.test',
+    path: '/portal',
     pages: {
-      '/Staff/Index': '<button onclick="location.href=\'/Staff/DetailsTraining\'">进行中</button>',
-      '/Staff/DetailsTraining': `<button onclick="window.open('${catalog}?trainingSID=demo')">进入学习</button>`,
-      [catalog]: `<table></table><script>
-        const pending = sessionStorage.getItem('fixture.completed') ? '' : ${JSON.stringify(row('first', '学习中'))};
-        document.querySelector('table').innerHTML =
-          ${JSON.stringify(row('previous', '已完成'))} + pending + ${JSON.stringify(row('next', '未学习'))};
-      </script>`,
-      '/Staff/ShowVideo/': `<main></main><script>
-        const initial = new URLSearchParams(location.search).get('staffCourseProgressSID') === 'first';
-        document.querySelector('main').innerHTML = initial ?
-          ${JSON.stringify(video(short))} : ${JSON.stringify(video(long))};
-        if (initial) document.querySelector('video').addEventListener('ended', () => {
-          sessionStorage.setItem('fixture.completed', '1');
+      '/portal': '<button onclick="location.href=\'/training\'">进行中</button>',
+      '/training': '<button onclick="window.open(\'/catalog\')">进入学习</button>',
+      '/catalog': `
+        <div role="tablist">
+          <button role="tab" id="tab-req" aria-selected="true" onclick="showTab('req')">必修课</button>
+          <button role="tab" id="tab-elec" aria-selected="false" onclick="showTab('elec')">选修课</button>
+          <button role="tab" id="tab-ext" aria-selected="false" onclick="showTab('ext')">拓展课</button>
+        </div>
+        <table id="list"><tbody></tbody></table>
+        <script>
+          const done = JSON.parse(sessionStorage.getItem('doneLessons') || '[]');
+          const data = {
+            req: [
+              { id: 'req-0', title: '必修导学', status: '已完成' },
+              { id: 'req-1', title: '必修第一讲', status: done.includes('req-1') ? '已完成' : '学习中' },
+            ],
+            elec: [
+              { id: 'elec-1', title: '选修专题课', status: done.includes('elec-1') ? '已完成' : '未学习' },
+            ],
+            ext: [
+              { id: 'ext-1', title: '拓展前沿课', status: done.includes('ext-1') ? '已完成' : '未学习' },
+            ],
+          };
+          window.showTab = function(key) {
+            for (const k of ['req', 'elec', 'ext']) {
+              document.getElementById('tab-' + k).setAttribute('aria-selected', String(k === key));
+            }
+            const tbody = document.querySelector('#list tbody');
+            tbody.innerHTML = data[key].map(item =>
+              '<tr id="row-' + item.id + '"><td>' + item.title + '</td><td>' + item.status + '</td>' +
+              '<td><button onclick="window.open(\\'/watch?id=' + item.id + '\\')">学习</button></td></tr>'
+            ).join('');
+          };
+          showTab('req');
+        </script>`,
+      '/watch': `<main></main><script>
+        const id = new URLSearchParams(location.search).get('id');
+        document.querySelector('main').innerHTML = ${JSON.stringify(video(short))};
+        document.querySelector('video').addEventListener('ended', () => {
+          const done = JSON.parse(sessionStorage.getItem('doneLessons') || '[]');
+          if (!done.includes(id)) done.push(id);
+          sessionStorage.setItem('doneLessons', JSON.stringify(done));
         });
       </script>`,
     },
   });
-  reports.push('培训平台模拟：登录后进入课程，按目录切到下一节并续播');
+  reports.push('通用多菜单连播：自动依次切换必修课、选修课、拓展课直至全部学完');
+
+  // 2. Card-grid layout + URL-based sibling navigation tabs on another generic domain
+  await fixture(source, '', async page => {
+    await page.evaluate(() => {
+      localStorage.setItem('VedioFaster.config', JSON.stringify({
+        keepAliveMinutes: 10,
+        autoTokenLogin: true,
+        finishDelayMs: 300,
+        tabSettleMs: 300,
+      }));
+    });
+    await page.getByRole('button', { name: '开始连播' }).click();
+    await page.waitForURL('**/play/elec-2');
+    await page.getByText('全部菜单课程已学完', { exact: true }).waitFor({ timeout: 15000 });
+  }, {
+    origin: 'https://mooc-example.test',
+    path: '/required',
+    pages: {
+      '/required': `
+        <nav class="course-nav">
+          <a href="/required" class="active">必修课程</a>
+          <a href="/elective">选修课程</a>
+        </nav>
+        <div class="course-card"><h3>必修A</h3><span>100%</span><a href="/play/req-a">开始学习</a></div>`,
+      '/elective': `
+        <nav class="course-nav">
+          <a href="/required">必修课程</a>
+          <a href="/elective" class="active">选修课程</a>
+        </nav>
+        <div id="cards"></div>
+        <script>
+          const pct = sessionStorage.getItem('elec2Done') ? '100%' : '35%';
+          document.getElementById('cards').innerHTML =
+            '<div class="course-card"><h3>选修B</h3><span>' + pct + '</span><a href="/play/elec-2">继续学习</a></div>';
+        </script>`,
+      '/play/elec-2': `${video(short)}<script>
+        document.querySelector('video').addEventListener('ended', () => {
+          sessionStorage.setItem('elec2Done', '1');
+        });
+      </script>`,
+    },
+  });
+  reports.push('通用卡片布局与链接式并列菜单：基于百分比进度跨页切换选修课并学完');
+
+  // 3. Keep-alive background ping during playback (prevents session timeout without interrupting video)
+  let keepAlivePings = 0;
+  await fixture(source, video(long), async page => {
+    await page.evaluate(() => {
+      localStorage.setItem('VedioFaster.config', JSON.stringify({
+        keepAliveMinutes: 10,
+        keepAliveMs: 450,
+        autoTokenLogin: true,
+      }));
+    });
+    await page.getByRole('button', { name: '开始连播' }).click();
+    await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+    await page.waitForTimeout(1100);
+    assert.ok(keepAlivePings >= 1, 'Expected at least 1 keep-alive ping during playback');
+    assert.equal(await page.locator('video').evaluate(v => !v.paused && v.currentTime > 0), true);
+  }, {
+    origin: 'https://keepalive-fixture.test',
+    path: '/player',
+    onRequest(req) {
+      if (req.resourceType() === 'fetch') keepAlivePings++;
+    },
+  });
+  reports.push('定时保活刷新：视频播放期间后台静默保活不中断播放');
+
+  // 4. Browser-cached Token automatic login after session timeout redirect
+  await fixture(source, '', async page => {
+    await page.evaluate(() => {
+      localStorage.setItem('VedioFaster.config', JSON.stringify({
+        keepAliveMinutes: 10,
+        autoTokenLogin: true,
+        finishDelayMs: 300,
+        tabSettleMs: 300,
+      }));
+      localStorage.setItem('access_token', 'cached-jwt-token-xyz');
+      document.cookie = 'session_sid=sid-999; path=/';
+    });
+    await page.goto('https://token-school.test/catalog');
+    // Start automation on catalog so token is cached and lastActiveUrl is recorded
+    await page.getByRole('button', { name: '开始连播' }).click();
+    await page.waitForURL('**/play-token');
+    await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+    // Simulate session timeout: clear auth token & cookie and redirect to login page
+    await page.evaluate(() => {
+      localStorage.removeItem('access_token');
+      document.cookie = 'session_sid=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
+      location.assign('/login');
+    });
+    // Wait until /login is visited and then restored back to /play-token
+    await page.waitForURL('**/login', { timeout: 10000 });
+    await page.waitForURL('**/play-token', { timeout: 10000 });
+    await page.waitForLoadState('domcontentloaded');
+    const restoredToken = await page.evaluate(() => localStorage.getItem('access_token'));
+    const restoredCookie = await page.evaluate(() => document.cookie);
+    assert.equal(restoredToken, 'cached-jwt-token-xyz');
+    assert.ok(restoredCookie.includes('session_sid=sid-999'));
+  }, {
+    origin: 'https://token-school.test',
+    path: '/login',
+    pages: {
+      '/catalog': `
+        <script>
+          if (!localStorage.getItem('access_token')) location.replace('/login');
+        </script>
+        <table><tbody>
+          <tr><td>课程一</td><td>未学习</td><td><a href="/play-token">学习</a></td></tr>
+        </tbody></table>`,
+      '/play-token': `
+        <script>
+          if (!localStorage.getItem('access_token')) location.replace('/login');
+        </script>
+        ${video(long)}`,
+      '/login': `
+        <h1>用户登录</h1>
+        <form><input type="text" name="user"><input type="password" name="pass"><button type="submit">登录</button></form>`,
+    },
+  });
+  reports.push('浏览器缓存 Token 登录：超时跳转登录页后自动恢复缓存 Token 并返回续播');
 
   return { fullLines: lines(source), basicLines: lines(basic), reports };
 }
