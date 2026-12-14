@@ -60,4 +60,4 @@ VEDIOFASTER_BROWSER_CHANNEL=msedge node tests/browser.mjs
 - 播放期间后台定时保活刷新
 - 超时跳转登录页后通过浏览器缓存 Token 自动恢复并续播
 
-当前脚本版本为 `@version 0.1.2`，订阅地址指向 `main` 分支，Tampermonkey 会自动检测到新版本更新。
+当前脚本版本为 `@version 0.1.3`，订阅地址指向 `main` 分支，Tampermonkey 会自动检测到新版本更新。

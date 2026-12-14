@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VedioFaster 通用视频连播
 // @namespace    https://github.com/Simple53/VedioFaster
-// @version      0.1.2
+// @version      0.1.3
 // @description  通用网页视频连播：自动解析后台数据与课程目录查找未播放/未放完视频、并列菜单自动切换、后台切窗续播、定时保活与缓存 Token 登录
 // @match        *://*/*
 // @noframes
@@ -79,6 +79,7 @@
         entry.video.muted = true;
         try { await entry.video.play(); return; } catch { entry.video.muted = false; }
       }
+      if (site?.tryPlayerBigPlay?.(entry.video)) return;
       if (enabled && current === entry) show('请点击播放器上的播放按钮');
     });
   }
@@ -169,6 +170,7 @@
     completedLesson: 'VedioFaster.completedLesson',
     completedAt: 'VedioFaster.completedAt',
     visitedTabs: 'VedioFaster.visitedTabs',
+    visitedStatusTabs: 'VedioFaster.visitedStatusTabs',
     activeTab: 'VedioFaster.activeTab',
     retryReload: 'VedioFaster.retryReload',
     tokenGuard: 'VedioFaster.tokenGuard',
@@ -281,6 +283,16 @@
   function pickField(obj, keys) {
     for (const k of keys) {
       if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') return obj[k];
+    }
+    const lowerMap = new Map();
+    for (const [k, v] of Object.entries(obj)) {
+      if (v !== undefined && v !== null && v !== '') {
+        lowerMap.set(k.toLowerCase().replace(/[_-]/g, ''), v);
+      }
+    }
+    for (const k of keys) {
+      const hit = lowerMap.get(k.toLowerCase().replace(/[_-]/g, ''));
+      if (hit !== undefined) return hit;
     }
     return undefined;
   }
@@ -707,40 +719,67 @@
     return 'unknown';
   }
 
+  const CATEGORY_MENU_RE = /(?:必修|选修|拓展|专业|公需|通识|公开|专题|基础|进阶|选学|自选|必学|核心|推荐|模块|阶段|章节|目录|微课|录播|直播|required|elective|optional|extended|module|chapter|category)/i;
+  const STATUS_MENU_RE = /^(?:全部|全部课程|未播放|未放完|未播完|待播放|未学习|未完成|待学习|未开始|学习中|播放中|进行中|unplayed|unwatched|in\s*progress|all)$/i;
+  const STATUS_PREFER_RE = /^(?:未播放|未放完|未播完|待播放|未学习|未完成|待学习|未开始|全部|全部课程|unplayed|unwatched|all)$/i;
+
   function findActionInItem(item) {
-    const controls = [...item.querySelectorAll('button, a[href], input[type="button"], [role="button"]')]
-      .filter(el => !isDisabledControl(el));
-    const explicit = controls.find(el => {
-      const label = normalize(el.value || el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent);
-      return STUDY_BTN_RE.test(label);
-    });
-    if (explicit) return explicit;
-    const sameOriginLink = controls.find(el =>
-      el.matches('a[href]') && el.origin === location.origin && el.getAttribute('href') !== '#' &&
-      !el.matches('[download]'));
-    if (sameOriginLink) return sameOriginLink;
-    if (controls.length === 1) return controls[0];
+    const queryControls = root => [
+      ...root.querySelectorAll('button, a, input[type="button"], [role="button"], [onclick], [class*="btn"], [class*="study"], [class*="play"]'),
+    ].filter(el => !isDisabledControl(el));
+
+    const pickFrom = controls => {
+      const explicit = controls.find(el => {
+        const label = normalize(el.value || el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent);
+        return STUDY_BTN_RE.test(label);
+      });
+      if (explicit) return explicit;
+      const sameOriginLink = controls.find(el =>
+        el.matches('a[href]') && el.origin === location.origin && el.getAttribute('href') !== '#' &&
+        !/^javascript:/i.test(el.getAttribute('href') || '') && !el.matches('[download]'));
+      if (sameOriginLink) return sameOriginLink;
+      const jsLinkOrBtn = controls.find(el => el.matches('button, a, input[type="button"], [role="button"], [onclick]'));
+      if (jsLinkOrBtn) return jsLinkOrBtn;
+      return null;
+    };
+
+    const direct = pickFrom(queryControls(item));
+    if (direct) return direct;
+
+    // EasyUI / split-table support: find paired row with same datagrid-row-index
+    const rowIdx = item.getAttribute?.('datagrid-row-index');
+    if (rowIdx != null) {
+      const gridView = item.closest('.datagrid-view') || document;
+      const paired = [...gridView.querySelectorAll(`tr[datagrid-row-index="${CSS.escape(rowIdx)}"]`)]
+        .filter(r => r !== item && visible(r));
+      for (const pRow of paired) {
+        const found = pickFrom(queryControls(pRow));
+        if (found) return found;
+      }
+    }
+
     if (item.matches('a[href], button, [role="button"], [tabindex]') && !isDisabledControl(item)) return item;
     if (typeof item.onclick === 'function' || item.hasAttribute('onclick')) return item;
     return null;
   }
 
-  function findCourseItems(root = document, excludeContainer = null) {
+  function findCourseItems(root = document, excludeContainers = []) {
+    const excluded = Array.isArray(excludeContainers) ? excludeContainers.filter(Boolean) : [excludeContainers].filter(Boolean);
     const raw = [
-      ...root.querySelectorAll('tbody tr, tr[id*="row"], tr'),
+      ...root.querySelectorAll('tbody tr, tr[id*="row"], tr[datagrid-row-index], tr'),
       ...root.querySelectorAll('[role="listitem"], [role="treeitem"], [class*="course"], [class*="lesson"], [class*="chapter"], [class*="video-item"], [class*="study-item"], [class*="card"], article, li'),
     ];
     const seen = new Set();
     const candidates = [];
     for (const el of raw) {
       if (seen.has(el) || !visible(el)) continue;
-      if (excludeContainer && excludeContainer.contains(el)) continue;
+      if (excluded.some(c => c.contains(el))) continue;
       if (el.localName === 'tr' && el.closest('thead')) continue;
       if (el.localName === 'tr' && !el.querySelector('td')) continue;
       if (el.closest('[role="tablist"], .nav-tabs, .el-tabs__nav, .ant-tabs-nav-list, .layui-tab-title')) continue;
       seen.add(el);
       const text = normalize(el.innerText || el.textContent);
-      if (!text || text.length > 500 || ENTRY_BTN_RE.test(text)) continue;
+      if (!text || text.length > 500 || ENTRY_BTN_RE.test(text) || STATUS_MENU_RE.test(text)) continue;
       const status = itemStatus(el);
       const action = findActionInItem(el);
       if ((status !== 'unknown' && (action || status === 'done')) ||
@@ -865,46 +904,54 @@
     return result;
   }
 
-  function findSiblingTabGroup() {
+  function findAllTabGroups() {
     const containers = new Set([
       ...document.querySelectorAll('[role="tablist"], .nav-tabs, .nav-pills, .el-tabs__nav, .ant-tabs-nav-list, .layui-tab-title, .tabs, .tab-nav, .tab-header, .tab-list, .ivu-tabs-nav, .van-tabs__nav'),
       ...document.querySelectorAll('nav, ul, ol, [class*="tab"], [class*="menu"], [class*="nav"]'),
     ]);
 
-    let best = null;
+    const candidates = [];
+    const seenContainers = new Set();
+
+    const addCandidate = (container, rawItems, isSemanticTablist, bottomUpBonus = 0) => {
+      if (seenContainers.has(container)) return;
+      if (rawItems.length < 2 || rawItems.length > 20) return;
+      const items = detectVisualActive(rawItems);
+      const categoryMatches = items.filter(it => CATEGORY_MENU_RE.test(it.label)).length;
+      const statusMatches = items.filter(it => STATUS_MENU_RE.test(it.label)).length;
+      const courseMatches = items.filter(it => COURSE_MENU_RE.test(it.label)).length;
+      const hasActive = items.some(it => it.active);
+
+      if (!isSemanticTablist && courseMatches < 2 && !(courseMatches >= 1 && hasActive)) return;
+
+      seenContainers.add(container);
+      const kind = (categoryMatches >= statusMatches && categoryMatches > 0) ? 'category'
+        : (statusMatches >= 1 ? 'status' : 'category');
+      const score = items.length + (isSemanticTablist ? 20 : 0) + (hasActive ? 15 : 0) +
+        courseMatches * 25 + bottomUpBonus;
+      const tabs = items.map((it, idx) => ({ ...it, signature: tabSignature(it.el, idx) }));
+      candidates.push({ container, tabs, score, courseMatches, kind });
+    };
+
     for (const container of containers) {
       if (!visible(container)) continue;
       const rawItems = extractTabItems(container);
-      if (rawItems.length < 2 || rawItems.length > 20) continue;
-      const items = detectVisualActive(rawItems);
-      const courseMatches = items.filter(it => COURSE_MENU_RE.test(it.label)).length;
-      const hasActive = items.some(it => it.active);
       const isSemanticTablist = container.matches('[role="tablist"], .nav-tabs, .el-tabs__nav, .ant-tabs-nav-list, .layui-tab-title, .tabs, .tab-nav, .tab-header, .tab-list');
-
-      if (!isSemanticTablist && courseMatches < 2 && !(courseMatches >= 1 && hasActive)) continue;
-
-      let score = items.length;
-      if (isSemanticTablist) score += 20;
-      if (hasActive) score += 15;
-      score += courseMatches * 25;
-
-      const tabs = items.map((it, idx) => ({ ...it, signature: tabSignature(it.el, idx) }));
-      if (!best || score > best.score) {
-        best = { container, tabs, score, courseMatches };
-      }
+      addCandidate(container, rawItems, isSemanticTablist, 0);
     }
 
     for (const { container, items } of findBottomUpCourseMenus()) {
-      const courseMatches = items.filter(it => COURSE_MENU_RE.test(it.label)).length;
-      const hasActive = items.some(it => it.active);
-      const score = items.length + courseMatches * 30 + (hasActive ? 15 : 0);
-      const tabs = items.map((it, idx) => ({ ...it, signature: tabSignature(it.el, idx) }));
-      if (!best || score > best.score) {
-        best = { container, tabs, score, courseMatches };
-      }
+      addCandidate(container, items, false, 10);
     }
 
-    return best;
+    candidates.sort((a, b) => b.score - a.score);
+    const categoryGroup = candidates.find(g => g.kind === 'category') || null;
+    const statusGroup = candidates.find(g => g.kind === 'status' && g.container !== categoryGroup?.container) || null;
+    return { categoryGroup, statusGroup, primary: categoryGroup || statusGroup };
+  }
+
+  function findSiblingTabGroup() {
+    return findAllTabGroups().primary;
   }
 
   function findPaginationNext() {
@@ -925,15 +972,13 @@
   }
 
   function findPortalEntry() {
-    const directLinks = [...document.querySelectorAll('a[href]')].filter(link =>
-      !isDisabledControl(link) && !link.closest('header, nav, footer') &&
-      link.origin === location.origin && PORTAL_LINK_RE.test(link.pathname));
-    const uniqueHrefs = [...new Set(directLinks.map(l => l.href))];
-    if (uniqueHrefs.length === 1) return directLinks[0];
+    const inNav = el => Boolean(el.closest('header, nav, footer, [role="tablist"], .nav-tabs'));
 
-    const controls = [...document.querySelectorAll('button, a[href], input[type="button"], [role="button"], [onclick]')].filter(el => {
-      if (isDisabledControl(el)) return false;
-      if (el.matches('a[href]') && (el.origin !== location.origin || el.getAttribute('href') === '#')) return false;
+    // 1. Explicit learning entry buttons (进入学习 / 开始学习 / 继续学习 / 去学习 / 立即学习)
+    const controls = [...document.querySelectorAll('button, a, input[type="button"], [role="button"], [onclick], [class*="btn"]')].filter(el => {
+      if (isDisabledControl(el) || inNav(el)) return false;
+      if (el.matches('a[href]') && el.origin !== location.origin && !/^javascript:/i.test(el.getAttribute('href') || '')) return false;
+      if (el.matches('a[href]') && el.getAttribute('href') === '#') return false;
       const label = normalize(el.value || el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent);
       return ENTRY_BTN_RE.test(label);
     });
@@ -941,10 +986,27 @@
       const label = normalize(el.value || el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent);
       return ENTRY_LEARN_RE.test(label);
     });
-    if (learnBtns.length === 1) return learnBtns[0];
-    if (controls.length === 1) return controls[0];
-    const nativeButtons = controls.filter(el => el.matches('button, a[href], input[type="button"]'));
-    if (nativeButtons.length === 1) return nativeButtons[0];
+    if (learnBtns.length >= 1) return learnBtns[0];
+
+    // 2. Active "进行中" buttons (prefer native button/link/onclick)
+    const nativeControls = controls.filter(el => el.matches('button, a, input[type="button"], [role="button"], [onclick]'));
+    if (nativeControls.length >= 1) return nativeControls[0];
+    if (controls.length >= 1) return controls[0];
+
+    // 3. Direct same-origin link pointing to a training progress / detail page
+    const directLinks = [...document.querySelectorAll('a[href]')].filter(link =>
+      !isDisabledControl(link) && !inNav(link) &&
+      link.origin === location.origin && PORTAL_LINK_RE.test(link.pathname));
+    if (directLinks.length >= 1) return directLinks[0];
+
+    // 4. Card/row marked "进行中" containing a clickable action/link
+    const cards = [...document.querySelectorAll('[class*="card"], [class*="item"], li, tr')].filter(el =>
+      visible(el) && !inNav(el) && /进行中/.test(normalize(el.innerText || el.textContent)) &&
+      (el.innerText || '').length < 400);
+    for (const card of cards) {
+      const act = findActionInItem(card);
+      if (act && act !== card) return act;
+    }
     return null;
   }
 
@@ -1071,6 +1133,9 @@
   }
 
   let lastBgResumeAt = 0;
+  let initialPlayRetries = 0;
+  let lastInitRetryAt = 0;
+
   function resumeInBackground(video) {
     const now = Date.now();
     if (now - lastBgResumeAt < 600) return;
@@ -1082,6 +1147,26 @@
       }
       if (enabled) show('后台播放受限 · 请返回播放器');
     });
+  }
+
+  function tryPlayerBigPlay(video) {
+    const selectors = [
+      '.vjs-big-play-button',
+      '.prism-big-play-btn',
+      '.xgplayer-start',
+      '.dplayer-play-icon',
+      '.plyr__control--overlaid',
+      '[class*="big-play"]',
+      '[class*="play-btn"]',
+    ].join(',');
+    for (const root of playerRoots?.(video) || [document]) {
+      const btn = [...root.querySelectorAll(selectors)].find(el => !isDisabledControl(el));
+      if (btn) {
+        btn.click();
+        return true;
+      }
+    }
+    return false;
   }
 
   function findPendingBackendLesson() {
@@ -1103,6 +1188,23 @@
     return null;
   }
 
+  function switchToNextStatusTab(statusGroup) {
+    if (!statusGroup || !statusGroup.tabs.length) return false;
+    const visited = new Set(readJson(sGet, KEYS.visitedStatusTabs, []));
+    const active = statusGroup.tabs.find(t => t.active);
+    if (active) visited.add(active.signature);
+    sSet(KEYS.visitedStatusTabs, JSON.stringify([...visited]));
+
+    const remaining = statusGroup.tabs.filter(t => !visited.has(t.signature));
+    if (!remaining.length) return false;
+    // Prefer 未播放 / 未学习 / 未完成 / 全部 over 学习中
+    const nextTab = remaining.find(t => STATUS_PREFER_RE.test(t.label)) || remaining[0];
+    tabSwitchUntil = Date.now() + (getConfig().tabSettleMs || 1200);
+    show(`切换筛选栏至「${nextTab.label}」`);
+    openSameTab(nextTab.el);
+    return true;
+  }
+
   function switchToNextSiblingTab(tabGroup) {
     if (!tabGroup || !tabGroup.tabs.length) return false;
     const visited = new Set(readJson(sGet, KEYS.visitedTabs, []));
@@ -1115,6 +1217,7 @@
     if (!nextTab) return false;
 
     sSet(KEYS.activeTab, nextTab.signature);
+    sSet(KEYS.visitedStatusTabs, '[]');
     sSet(KEYS.retryReload, '0');
     tabSwitchUntil = Date.now() + (getConfig().tabSettleMs || 1200);
     show(`当前菜单已学完 · 切换至「${nextTab.label}」`);
@@ -1123,12 +1226,15 @@
   }
 
   site = {
+    tryPlayerBigPlay,
     onToggle(active) {
       if (active) {
         sSet(KEYS.visitedTabs, '[]');
+        sSet(KEYS.visitedStatusTabs, '[]');
         sSet(KEYS.retryReload, '0');
         sSet(KEYS.tokenGuard, null);
         lastKeepAliveAt = Date.now();
+        initialPlayRetries = 0;
         opening = false;
       } else {
         clearTimeout(retryTimer);
@@ -1137,6 +1243,7 @@
     },
     onPlaying(video) {
       opening = false;
+      initialPlayRetries = 0;
       lastVideoTime = video.currentTime;
       lastVideoProgressAt = Date.now();
       sSet(KEYS.lastActiveUrl, location.href);
@@ -1150,8 +1257,20 @@
         sSet(KEYS.lastActiveUrl, location.href);
       }
       if (enabled) {
-        if (video && video.paused && !video.ended && !video.seeking && isBackground()) {
-          resumeInBackground(video);
+        if (video && video.paused && !video.ended && !video.seeking) {
+          if (isBackground()) {
+            resumeInBackground(video);
+          } else if (video.currentTime === 0 && initialPlayRetries < 5 && Date.now() - lastInitRetryAt > 1200) {
+            initialPlayRetries++;
+            lastInitRetryAt = Date.now();
+            video.play().catch(async error => {
+              if (error?.name === 'NotAllowedError' && !video.muted && enabled) {
+                video.muted = true;
+                try { await video.play(); return; } catch { video.muted = false; }
+              }
+              tryPlayerBigPlay(video);
+            });
+          }
         }
         maybeKeepAlive(video);
         checkVideoStall(video);
@@ -1181,12 +1300,12 @@
       captureTokens(false);
       sSet(KEYS.lastActiveUrl, location.href);
 
-      const tabGroup = findSiblingTabGroup();
-      // If returning to an SPA catalog URL, restore the previously active tab if not yet exhausted
+      const { categoryGroup, statusGroup, primary: tabGroup } = findAllTabGroups();
+      // If returning to an SPA catalog URL, restore the previously active category tab if not yet exhausted
       const savedTabSig = sGet(KEYS.activeTab);
-      if (tabGroup && savedTabSig) {
+      if (categoryGroup && savedTabSig) {
         const visited = new Set(readJson(sGet, KEYS.visitedTabs, []));
-        const savedTab = tabGroup.tabs.find(t => t.signature === savedTabSig);
+        const savedTab = categoryGroup.tabs.find(t => t.signature === savedTabSig);
         if (savedTab && !savedTab.active && !visited.has(savedTab.signature)) {
           tabSwitchUntil = Date.now() + (getConfig().tabSettleMs || 1200);
           show(`正在恢复菜单「${savedTab.label}」`);
@@ -1195,7 +1314,7 @@
         }
       }
 
-      const items = findCourseItems(document, tabGroup?.container);
+      const items = findCourseItems(document, [categoryGroup?.container, statusGroup?.container]);
       const hasDone = items.some(it => it.status === 'done');
       const hasActionablePending = items.some(it => (it.status === 'in_progress' || it.status === 'pending') && it.action);
       if (items.length > 0 && (hasActionablePending || hasDone)) {
@@ -1218,7 +1337,6 @@
               }
               return;
             }
-            // After 3 retries, try another pending item if one exists
             const alt = pending.find(it => lessonSignature(it) !== lastSig && it.action);
             if (!alt) {
               show('平台进度暂未更新 · 已暂停等待手动确认');
@@ -1234,8 +1352,8 @@
           }
           markOpening();
           sSet(KEYS.catalogUrl, location.href);
-          if (tabGroup) {
-            const activeTab = tabGroup.tabs.find(t => t.active);
+          if (categoryGroup) {
+            const activeTab = categoryGroup.tabs.find(t => t.active);
             if (activeTab) sSet(KEYS.activeTab, activeTab.signature);
           }
           sSet(KEYS.completedLesson, sig);
@@ -1257,7 +1375,9 @@
           return;
         }
 
-        // All visible items on this page are done -> try pagination next, then sibling tabs!
+        // Current status filter / page has no pending items -> switch status filter (e.g. 学习中 -> 未播放), then pagination, then category (必修课 -> 选修课 -> 拓展课)!
+        if (statusGroup && switchToNextStatusTab(statusGroup)) return;
+
         const nextPage = findPaginationNext();
         if (nextPage) {
           tabSwitchUntil = Date.now() + (getConfig().tabSettleMs || 1200);
@@ -1266,18 +1386,13 @@
           return;
         }
 
-        if (tabGroup && switchToNextSiblingTab(tabGroup)) return;
+        if (categoryGroup && switchToNextSiblingTab(categoryGroup)) return;
 
         show(tabGroup ? '全部菜单课程已学完' : '当前目录课程已全部学完');
         return;
       }
 
-      // No course items yet — allow brief initial settle time before switching tabs or hub entry
-      if (Date.now() - pageLoadedAt < (getConfig().tabSettleMs || 1200)) {
-        show('正在等待页面加载课程目录');
-        return;
-      }
-
+      // Check backend JSON first if available
       const backendPending = findPendingBackendLesson();
       if (backendPending) {
         markOpening();
@@ -1289,7 +1404,21 @@
         return;
       }
 
+      // On portal/hub pages (e.g. /Staff) without course tabs, jump immediately!
       const entry = findPortalEntry();
+      if (entry && !categoryGroup) {
+        markOpening();
+        show(`正在进入「${normalize(entry.value || entry.textContent)}」`);
+        openSameTab(entry);
+        return;
+      }
+
+      // Allow brief initial settle time for AJAX course tables to render before switching empty tabs
+      if (Date.now() - pageLoadedAt < (getConfig().tabSettleMs || 1200)) {
+        show('正在等待页面加载课程目录');
+        return;
+      }
+
       if (entry) {
         markOpening();
         show(`正在进入「${normalize(entry.value || entry.textContent)}」`);
@@ -1297,7 +1426,14 @@
         return;
       }
 
-      if (tabGroup && switchToNextSiblingTab(tabGroup)) return;
+      // Current tab is empty (e.g. "学习中" has 0 rows) -> switch status filter (e.g. to "未播放"), then next category ("选修课"/"拓展课")!
+      if (statusGroup && switchToNextStatusTab(statusGroup)) return;
+      if (categoryGroup && switchToNextSiblingTab(categoryGroup)) return;
+
+      if (categoryGroup) {
+        show('全部菜单课程已学完');
+        return;
+      }
 
       show('等待课程目录或播放器');
     },

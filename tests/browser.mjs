@@ -452,6 +452,97 @@ export async function run(browser) {
   }, { origin: 'https://bg-play.test' });
   reports.push('后台切窗播放保护：拦截切窗暂停并自动恢复后台续播');
 
+  // 8. Exact real-world scenario: 2D Category (必修/选修/拓展) x Status (学习中 empty -> 未播放) + EasyUI split-table + nav noise on /Staff
+  await fixture(source, '', async page => {
+    await page.evaluate(() => {
+      localStorage.setItem('VedioFaster.config', JSON.stringify({
+        keepAliveMinutes: 10,
+        autoTokenLogin: true,
+        finishDelayMs: 300,
+        tabSettleMs: 300,
+      }));
+    });
+    await page.getByRole('button', { name: '开始连播' }).click();
+    await page.waitForURL(url => url.pathname === '/Staff/ShowVideo' && url.searchParams.get('id') === 'elec-u1', { timeout: 15000 });
+    await page.waitForURL(url => url.pathname === '/Staff/ShowVideo' && url.searchParams.get('id') === 'ext-u1', { timeout: 15000 });
+    await page.getByText('全部菜单课程已学完', { exact: true }).waitFor({ timeout: 15000 });
+  }, {
+    origin: 'https://real-2d.test',
+    path: '/Staff',
+    pages: {
+      '/Staff': `
+        <nav><button>进行中</button><button>已结束</button></nav>
+        <div class="training-card">
+          <h3>2026年度培训</h3>
+          <button onclick="location.href='/Staff/DetailStaffProgress'">进行中</button>
+        </div>`,
+      '/Staff/DetailStaffProgress': `
+        <div style="display:flex;gap:16px">
+          <div class="left-box">
+            <h4>考核内容</h4>
+            <div id="cat-req" onclick="setCat('req')" style="padding:8px;background:#5476ce;color:#fff">必修课</div>
+            <div id="cat-elec" onclick="setCat('elec')" style="padding:8px;background:#fff;color:#5476ce">选修课</div>
+            <div id="cat-ext" onclick="setCat('ext')" style="padding:8px;background:#fff;color:#5476ce">拓展课</div>
+          </div>
+          <div>
+            <div role="tablist">
+              <button role="tab" id="st-learning" aria-selected="true" onclick="setStatus('learning')">学习中</button>
+              <button role="tab" id="st-unplayed" aria-selected="false" onclick="setStatus('unplayed')">未播放</button>
+              <button role="tab" id="st-done" aria-selected="false" onclick="setStatus('done')">已完成</button>
+            </div>
+            <div class="datagrid-view" style="display:flex">
+              <table class="datagrid-view1"><tbody id="left-rows"></tbody></table>
+              <table class="datagrid-view2"><tbody id="right-rows"></tbody></table>
+            </div>
+          </div>
+        </div>
+        <script>
+          let curCat = 'req';
+          let curStatus = 'learning';
+          const done = JSON.parse(sessionStorage.getItem('done2d') || '[]');
+          const db = {
+            req: [{ id: 'req-d1', title: '必修已完成', done: true }],
+            elec: [{ id: 'elec-u1', title: '选修未播放1', done: done.includes('elec-u1') }],
+            ext: [{ id: 'ext-u1', title: '拓展未播放1', done: done.includes('ext-u1') }],
+          };
+          function render() {
+            for (const c of ['req', 'elec', 'ext']) {
+              const el = document.getElementById('cat-' + c);
+              el.style.background = c === curCat ? '#5476ce' : '#fff';
+              el.style.color = c === curCat ? '#fff' : '#5476ce';
+            }
+            for (const s of ['learning', 'unplayed', 'done']) {
+              document.getElementById('st-' + s).setAttribute('aria-selected', String(s === curStatus));
+            }
+            const list = db[curCat].filter(item => {
+              if (curStatus === 'learning') return false; // 学习中 is always empty!
+              if (curStatus === 'unplayed') return !item.done;
+              return item.done;
+            });
+            document.getElementById('left-rows').innerHTML = list.map((it, idx) =>
+              '<tr datagrid-row-index="' + idx + '"><td>' + it.title + '</td><td>' + (it.done ? '已完成' : '未播放') + '</td></tr>'
+            ).join('');
+            document.getElementById('right-rows').innerHTML = list.map((it, idx) =>
+              '<tr datagrid-row-index="' + idx + '"><td><a href="javascript:void(0)" onclick="window.open(\\'/Staff/ShowVideo?id=' + it.id + '\\')">学习</a></td></tr>'
+            ).join('');
+          }
+          window.setCat = c => { curCat = c; curStatus = 'learning'; render(); };
+          window.setStatus = s => { curStatus = s; render(); };
+          render();
+        </script>`,
+      '/Staff/ShowVideo': `<main></main><script>
+        const id = new URLSearchParams(location.search).get('id');
+        document.querySelector('main').innerHTML = ${JSON.stringify(video(short))};
+        document.querySelector('video').addEventListener('ended', () => {
+          const done = JSON.parse(sessionStorage.getItem('done2d') || '[]');
+          if (!done.includes(id)) done.push(id);
+          sessionStorage.setItem('done2d', JSON.stringify(done));
+        });
+      </script>`,
+    },
+  });
+  reports.push('二维菜单引擎：Staff 干扰导航下自动跳转 + 空「学习中」自动切「未播放」+ EasyUI 分裂表格 + 选修/拓展全自动学完');
+
   return { fullLines: lines(source), basicLines: lines(basic), reports };
 }
 
