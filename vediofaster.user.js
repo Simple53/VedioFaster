@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         VedioFaster 通用视频连播
 // @namespace    https://github.com/Simple53/VedioFaster
-// @version      0.1.1
-// @description  通用网页视频连播：自动识别课程目录与并列菜单（必修/选修/拓展等）、定时保活防超时、浏览器缓存 Token 登录
+// @version      0.1.2
+// @description  通用网页视频连播：自动解析后台数据与课程目录查找未播放/未放完视频、并列菜单自动切换、后台切窗续播、定时保活与缓存 Token 登录
 // @match        *://*/*
 // @noframes
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        none
 // @updateURL    https://raw.githubusercontent.com/Simple53/VedioFaster/main/vediofaster.user.js
 // @downloadURL  https://raw.githubusercontent.com/Simple53/VedioFaster/main/vediofaster.user.js
@@ -214,6 +214,223 @@
     enabled = true;
     sSet(key, 'true');
   }
+
+  // ---------- Background Playback Guard (Keep playing when switching windows/tabs) ----------
+  const nativeHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden') ||
+    Object.getOwnPropertyDescriptor(document, 'hidden');
+  const nativeVisDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState') ||
+    Object.getOwnPropertyDescriptor(document, 'visibilityState');
+  const nativeHasFocus = Document.prototype.hasFocus;
+  let realHidden = Boolean(nativeHiddenDesc?.get ? nativeHiddenDesc.get.call(document) : document.hidden);
+  let realBlurred = false;
+
+  const isBackground = () => realHidden || realBlurred;
+
+  window.addEventListener('blur', event => {
+    realBlurred = true;
+    if (enabled) event.stopImmediatePropagation();
+  }, true);
+  window.addEventListener('focus', () => {
+    realBlurred = false;
+  }, true);
+  document.addEventListener('visibilitychange', event => {
+    realHidden = Boolean(nativeHiddenDesc?.get ? nativeHiddenDesc.get.call(document) : false);
+    if (enabled) event.stopImmediatePropagation();
+  }, true);
+  document.addEventListener('webkitvisibilitychange', event => {
+    realHidden = Boolean(nativeHiddenDesc?.get ? nativeHiddenDesc.get.call(document) : false);
+    if (enabled) event.stopImmediatePropagation();
+  }, true);
+  window.addEventListener('pagehide', event => {
+    if (enabled) event.stopImmediatePropagation();
+  }, true);
+
+  try {
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      get() { return enabled ? false : Boolean(nativeHiddenDesc?.get?.call(document)); },
+    });
+    Object.defineProperty(document, 'webkitHidden', {
+      configurable: true,
+      get() { return enabled ? false : Boolean(nativeHiddenDesc?.get?.call(document)); },
+    });
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get() { return enabled ? 'visible' : (nativeVisDesc?.get?.call(document) || 'visible'); },
+    });
+    Object.defineProperty(document, 'webkitVisibilityState', {
+      configurable: true,
+      get() { return enabled ? 'visible' : (nativeVisDesc?.get?.call(document) || 'visible'); },
+    });
+    document.hasFocus = function hasFocus() {
+      return enabled ? true : nativeHasFocus.call(document);
+    };
+  } catch { /* Non-configurable environment fallback handled by onPause/onTick. */ }
+
+  // ---------- Passive Backend Data Interception (Fetch & XHR) ----------
+  const backendLessons = new Map();
+  const TITLE_KEYS = ['courseName', 'lessonName', 'videoName', 'chapterName', 'sectionName', 'subjectName', 'courseTitle', 'title', 'name'];
+  const ID_KEYS = ['staffCourseProgressSID', 'courseProgressId', 'lessonId', 'videoId', 'courseId', 'chapterId', 'sid', 'SID', 'id', 'ID'];
+  const URL_KEYS = ['playUrl', 'videoUrl', 'studyUrl', 'courseUrl', 'lessonUrl', 'detailUrl', 'href', 'link', 'url'];
+  const BOOL_DONE_KEYS = ['isFinish', 'isFinished', 'finished', 'isComplete', 'isCompleted', 'completed', 'isLearned', 'learned', 'isPassed', 'passed', 'isWatched', 'watched', 'isEnd'];
+  const PCT_KEYS = ['progress', 'percent', 'studyPercent', 'finishPercent', 'learnPercent', 'playPercent', 'finishRate', 'completionRate', 'studyProgress', 'playProgress', 'rate', 'schedule'];
+  const WATCHED_TIME_KEYS = ['watchTime', 'studyTime', 'playTime', 'playedTime', 'learnedTime', 'viewTime', 'currentTime', 'lastTime', 'alreadyTime'];
+  const TOTAL_TIME_KEYS = ['duration', 'totalTime', 'videoTime', 'videoDuration', 'courseTime', 'needTime', 'allTime'];
+  const STATUS_KEYS = ['studyStatus', 'playStatus', 'learnStatus', 'finishStatus', 'statusName', 'statusText', 'progressText', 'status', 'state'];
+
+  function pickField(obj, keys) {
+    for (const k of keys) {
+      if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') return obj[k];
+    }
+    return undefined;
+  }
+
+  function parseNumeric(val) {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (typeof val === 'string') {
+      const m = val.trim().match(/^(\d+(?:\.\d+)?)\s*%?$/);
+      if (m) return Number(m[1]);
+    }
+    return null;
+  }
+
+  function classifyBackendRecord(rec) {
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return null;
+    const rawTitle = pickField(rec, TITLE_KEYS);
+    const rawId = pickField(rec, ID_KEYS);
+    if (!rawTitle && !rawId) return null;
+
+    let status = 'unknown';
+    const doneBool = pickField(rec, BOOL_DONE_KEYS);
+    if (typeof doneBool === 'boolean') {
+      status = doneBool ? 'done' : 'pending';
+    } else if (doneBool === 1 || doneBool === '1' || doneBool === 'true') {
+      status = 'done';
+    } else if (doneBool === 0 || doneBool === '0' || doneBool === 'false') {
+      status = 'pending';
+    }
+
+    if (status === 'unknown') {
+      const pctRaw = pickField(rec, PCT_KEYS);
+      const pct = parseNumeric(pctRaw);
+      if (pct !== null) {
+        const normalizedPct = (pct > 0 && pct <= 1 && !String(pctRaw).includes('%') && pct !== 1) ? pct * 100 : pct;
+        if (normalizedPct >= 99.9) status = 'done';
+        else if (normalizedPct > 0) status = 'in_progress';
+        else status = 'pending';
+      }
+    }
+
+    if (status === 'unknown') {
+      const watched = parseNumeric(pickField(rec, WATCHED_TIME_KEYS));
+      const total = parseNumeric(pickField(rec, TOTAL_TIME_KEYS));
+      if (watched !== null && total !== null && total > 0) {
+        if (watched >= total * 0.99) status = 'done';
+        else if (watched > 0) status = 'in_progress';
+        else status = 'pending';
+      }
+    }
+
+    if (status === 'unknown') {
+      const st = pickField(rec, STATUS_KEYS);
+      if (typeof st === 'string') {
+        if (/(?:学习中|播放中|进行中|继续学习|继续观看|未看完|未放完|未播完|in\s*progress)/i.test(st)) status = 'in_progress';
+        else if (/(?:未播放|待播放|未学习|未开始|未完成|待学习|未观看|not\s*started|unwatched|unplayed|pending)/i.test(st)) status = 'pending';
+        else if (/(?:已完成|已学完|已播放|已播完|已修完|已通过|已结束|completed|finished|done)/i.test(st)) status = 'done';
+      }
+    }
+
+    let playUrl = '';
+    const rawUrl = pickField(rec, URL_KEYS);
+    if (typeof rawUrl === 'string' && rawUrl.trim() && !/^javascript:/i.test(rawUrl.trim())) {
+      try {
+        const u = new URL(rawUrl.trim(), location.href);
+        if (u.origin === location.origin && u.href !== location.href) playUrl = u.href;
+      } catch { /* ignore */ }
+    }
+
+    if (status === 'unknown' && !playUrl) return null;
+    return {
+      id: rawId != null ? String(rawId) : '',
+      title: rawTitle != null ? normalize(String(rawTitle)) : '',
+      status,
+      playUrl,
+      updatedAt: Date.now(),
+    };
+  }
+
+  function ingestBackendPayload(data, depth = 0) {
+    if (!data || typeof data !== 'object' || depth > 5) return;
+    if (Array.isArray(data)) {
+      for (const item of data) {
+        const parsed = classifyBackendRecord(item);
+        if (parsed) {
+          const mapKey = parsed.id || parsed.playUrl || parsed.title;
+          if (mapKey) backendLessons.set(mapKey, parsed);
+        } else if (item && typeof item === 'object') {
+          ingestBackendPayload(item, depth + 1);
+        }
+      }
+      return;
+    }
+    for (const val of Object.values(data)) {
+      if (val && typeof val === 'object') ingestBackendPayload(val, depth + 1);
+    }
+  }
+
+  function lookupBackendStatus(el, text) {
+    if (!backendLessons.size) return 'unknown';
+    const htmlHint = [
+      el.id,
+      el.getAttribute('data-id'),
+      el.querySelector('a[href]')?.getAttribute('href'),
+      el.querySelector('[onclick]')?.getAttribute('onclick'),
+      el.getAttribute('onclick'),
+    ].filter(Boolean).join(' ');
+    for (const lesson of backendLessons.values()) {
+      if (lesson.status === 'unknown') continue;
+      if (lesson.id && lesson.id.length >= 2 && htmlHint.includes(lesson.id)) return lesson.status;
+      if (lesson.title && lesson.title.length >= 2 && text.includes(lesson.title)) return lesson.status;
+    }
+    return 'unknown';
+  }
+
+  try {
+    const nativeFetch = window.fetch;
+    if (typeof nativeFetch === 'function') {
+      window.fetch = function interceptedFetch(...args) {
+        const promise = nativeFetch.apply(this, args);
+        promise.then(res => {
+          try {
+            const ct = res.headers?.get('content-type') || '';
+            if (res.ok && /json|javascript|text\/plain/i.test(ct)) {
+              res.clone().json().then(ingestBackendPayload).catch(() => {});
+            }
+          } catch { /* ignore */ }
+        }).catch(() => {});
+        return promise;
+      };
+    }
+    const nativeXhrOpen = XMLHttpRequest.prototype.open;
+    const nativeXhrSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function interceptedOpen(method, url, ...rest) {
+      this._vfUrl = url;
+      return nativeXhrOpen.call(this, method, url, ...rest);
+    };
+    XMLHttpRequest.prototype.send = function interceptedSend(...args) {
+      this.addEventListener('load', () => {
+        try {
+          if (this.status >= 200 && this.status < 300 && typeof this.responseText === 'string') {
+            const trimmed = this.responseText.trim();
+            if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+              ingestBackendPayload(JSON.parse(trimmed));
+            }
+          }
+        } catch { /* ignore */ }
+      });
+      return nativeXhrSend.apply(this, args);
+    };
+  } catch { /* ignore hook restrictions */ }
 
   function isDisabledControl(el) {
     if (!el || !visible(el)) return true;
@@ -433,17 +650,25 @@
   }
 
   // ---------- Universal DOM Structure Analyzer ----------
-  const COURSE_MENU_RE = /(?:必修|选修|拓展|专业|公需|通识|公开|专题|基础|进阶|选学|自选|必学|核心|推荐|全部课程|我的课程|课程列表|模块|阶段|章节|目录|学习任务|培训内容|微课|录播|直播|required|elective|optional|extended|module|course|chapter|category)/i;
-  const EXCLUDE_MENU_RE = /^(?:退出|注销|登出|登录|注册|首页|主页|返回|个人中心|我的信息|账号|密码|设置|消息|通知|公告|帮助|客服|反馈|下载|证书|打印|发票|订单|购物车|考试|测验|问卷|评价|论坛|讨论|问答|笔记|收藏|上一页|下一页|首页|尾页|logout|sign\s*out|login|profile|settings|help|prev|next|\d+)$/i;
-  const COMPLETED_RE = /(?:已完成|已学完|已修完|已通过|已结束|100(?:\.0+)?\s*%|completed|finished)/i;
-  const IN_PROGRESS_RE = /(?:学习中|进行中|继续学习|继续观看|未看完|in\s*progress|continue)/i;
-  const PENDING_RE = /(?:未学习|未开始|未完成|待学习|去学习|开始学习|未观看|0(?:\.0+)?\s*%|not\s*started|unwatched|pending)/i;
-  const STUDY_BTN_RE = /^(?:继续学习|开始学习|进入学习|去学习|学习|观看|播放|听课|立即学习|进入观看|study|learn|watch|play|start|continue)$/i;
+  const COURSE_MENU_RE = /(?:必修|选修|拓展|专业|公需|通识|公开|专题|基础|进阶|选学|自选|必学|核心|推荐|全部课程|我的课程|课程列表|未播放|未放完|未播完|待播放|未学习|未完成|待学习|未开始|学习中|播放中|模块|阶段|章节|目录|学习任务|培训内容|微课|录播|直播|required|elective|optional|extended|unplayed|unwatched|module|course|chapter|category)/i;
+  const EXCLUDE_MENU_RE = /^(?:退出|注销|登出|登录|注册|首页|主页|返回|个人中心|我的信息|账号|密码|设置|消息|通知|公告|帮助|客服|反馈|下载|证书|打印|发票|订单|购物车|考试|测验|问卷|评价|论坛|讨论|问答|笔记|收藏|上一页|下一页|首页|尾页|已完成|已学完|已播放|已播完|已结束|logout|sign\s*out|login|profile|settings|help|prev|next|completed|finished|\d+)$/i;
+  const COMPLETED_RE = /(?:已完成|已学完|已播放|已播完|已修完|已通过|已结束|100(?:\.0+)?\s*%|completed|finished)/i;
+  const IN_PROGRESS_RE = /(?:学习中|播放中|进行中|继续学习|继续观看|继续播放|未看完|未放完|未播完|in\s*progress|continue)/i;
+  const PENDING_RE = /(?:未播放|待播放|未学习|未开始|未完成|待学习|去学习|开始学习|开始播放|未观看|0(?:\.0+)?\s*%|not\s*started|unwatched|unplayed|pending)/i;
+  const STUDY_BTN_RE = /^(?:继续学习|开始学习|进入学习|去学习|学习|继续播放|开始播放|观看|播放|听课|立即学习|进入观看|study|learn|watch|play|start|continue)$/i;
   const ENTRY_LEARN_RE = /^(?:进入学习|开始学习|继续学习|去学习|进入课程|开始培训|立即学习|enter\s*course|continue\s*learning|start\s*learning)$/i;
   const ENTRY_BTN_RE = /^(?:进入学习|开始学习|继续学习|去学习|进行中|进入课程|开始培训|立即学习|enter\s*course|continue\s*learning|start\s*learning)$/i;
   const PORTAL_LINK_RE = /\/(?:detailstaffprogress|detailstraining|courseprogress|trainingdetail|studydetail|mycourses?)\b/i;
   const RETURN_BTN_RE = /^(?:返回目录|返回课程|返回列表|返回培训|课程目录|back\s*to\s*(?:course|catalog|list))$/i;
   const NEXT_PAGE_RE = /^(?:下一页|下页|next\s*page|next|>|›|»)$/i;
+
+  function parseClockSeconds(str) {
+    const parts = str.split(':').map(Number);
+    if (parts.some(n => !Number.isFinite(n))) return null;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return null;
+  }
 
   function progressRatio(el) {
     const bar = el.querySelector('progress, [role="progressbar"], [aria-valuenow]');
@@ -455,11 +680,19 @@
     const text = normalize(el.innerText || el.textContent);
     const pct = text.match(/(\d+(?:\.\d+)?)\s*%/);
     if (pct) return Number(pct[1]) / 100;
+    const clock = text.match(/(\d{1,2}:\d{2}(?::\d{2})?)\s*\/\s*(\d{1,2}:\d{2}(?::\d{2})?)/);
+    if (clock) {
+      const cur = parseClockSeconds(clock[1]);
+      const tot = parseClockSeconds(clock[2]);
+      if (cur !== null && tot !== null && tot > 0) return cur / tot;
+    }
     return null;
   }
 
   function itemStatus(el) {
     const text = normalize(el.innerText || el.textContent);
+    const backend = lookupBackendStatus(el, text);
+    if (backend !== 'unknown') return backend;
     const ratio = progressRatio(el);
     if (ratio !== null) {
       if (ratio >= 0.999) return 'done';
@@ -837,6 +1070,39 @@
     return null;
   }
 
+  let lastBgResumeAt = 0;
+  function resumeInBackground(video) {
+    const now = Date.now();
+    if (now - lastBgResumeAt < 600) return;
+    lastBgResumeAt = now;
+    video.play().catch(async error => {
+      if (error?.name === 'NotAllowedError' && !video.muted && enabled) {
+        video.muted = true;
+        try { await video.play(); return; } catch { video.muted = false; }
+      }
+      if (enabled) show('后台播放受限 · 请返回播放器');
+    });
+  }
+
+  function findPendingBackendLesson() {
+    if (!backendLessons.size) return null;
+    const lastSig = sGet(KEYS.completedLesson);
+    const lastAt = Number(sGet(KEYS.completedAt) || 0);
+    const candidates = [...backendLessons.values()].filter(item =>
+      (item.status === 'pending' || item.status === 'in_progress') && item.playUrl);
+    if (!candidates.length) return null;
+    const ordered = [
+      ...candidates.filter(it => it.status === 'in_progress'),
+      ...candidates.filter(it => it.status === 'pending'),
+    ];
+    for (const item of ordered) {
+      const signature = `api|${item.id}|${item.playUrl}|${item.title}`;
+      if (lastSig && signature === lastSig && Date.now() - lastAt < 120000) continue;
+      return { ...item, signature };
+    }
+    return null;
+  }
+
   function switchToNextSiblingTab(tabGroup) {
     if (!tabGroup || !tabGroup.tabs.length) return false;
     const visited = new Set(readJson(sGet, KEYS.visitedTabs, []));
@@ -884,6 +1150,9 @@
         sSet(KEYS.lastActiveUrl, location.href);
       }
       if (enabled) {
+        if (video && video.paused && !video.ended && !video.seeking && isBackground()) {
+          resumeInBackground(video);
+        }
         maybeKeepAlive(video);
         checkVideoStall(video);
       }
@@ -976,6 +1245,18 @@
           return;
         }
 
+        // Check backend JSON data for any unplayed/unfinished lesson with direct playable URL
+        const backendPending = findPendingBackendLesson();
+        if (backendPending) {
+          markOpening();
+          sSet(KEYS.catalogUrl, location.href);
+          sSet(KEYS.completedLesson, backendPending.signature);
+          sSet(KEYS.retryReload, '0');
+          show(`根据后台数据打开未播完课程：${backendPending.title || '下一节'}`);
+          location.assign(backendPending.playUrl);
+          return;
+        }
+
         // All visible items on this page are done -> try pagination next, then sibling tabs!
         const nextPage = findPaginationNext();
         if (nextPage) {
@@ -994,6 +1275,17 @@
       // No course items yet — allow brief initial settle time before switching tabs or hub entry
       if (Date.now() - pageLoadedAt < (getConfig().tabSettleMs || 1200)) {
         show('正在等待页面加载课程目录');
+        return;
+      }
+
+      const backendPending = findPendingBackendLesson();
+      if (backendPending) {
+        markOpening();
+        sSet(KEYS.catalogUrl, location.href);
+        sSet(KEYS.completedLesson, backendPending.signature);
+        sSet(KEYS.retryReload, '0');
+        show(`根据后台数据打开未播放课程：${backendPending.title || '下一节'}`);
+        location.assign(backendPending.playUrl);
         return;
       }
 
@@ -1047,17 +1339,12 @@
       return true;
     },
     onPause(video) {
-      let resumed = false;
-      const reset = () => { resumed = false; };
-      window.addEventListener('focus', reset);
       return {
-        detach: () => window.removeEventListener('focus', reset),
+        detach() {},
         resume() {
-          if (!enabled || resumed || !video.paused || video.ended || video.seeking || document.hasFocus()) return;
-          resumed = true;
-          video.play().catch(() => {
-            if (enabled) show('后台播放已暂停 · 请返回播放器');
-          });
+          if (!enabled || !video.paused || video.ended || video.seeking) return;
+          if (!isBackground()) return;
+          resumeInBackground(video);
         },
       };
     },
@@ -1139,14 +1426,14 @@
         --border: oklch(0.87 0.021 169);
         --default: oklch(0.94 0.016 169);
         box-sizing: border-box;
-        width: min(228px, calc(100vw - 32px));
+        width: min(264px, calc(100vw - 32px));
         color: var(--foreground);
         background: var(--surface);
         border: 1px solid var(--border);
         border-radius: 16px;
-        padding: 10px 12px;
+        padding: 12px 14px;
         box-shadow: 0 4px 20px rgb(0 0 0 / 12%);
-        font: 400 12px/1.45 "Microsoft YaHei UI", "Noto Sans SC", "PingFang SC", sans-serif;
+        font: 400 12px/1.5 "Microsoft YaHei UI", "Noto Sans SC", "PingFang SC", sans-serif;
         line-break: strict;
         text-align: start;
       }
@@ -1166,37 +1453,47 @@
         margin: 8px 0 0;
         color: var(--muted);
         font-size: 12px;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
+        line-height: 1.45;
       }
       button {
-        display: inline-grid;
-        place-items: center;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 5px;
         border: 0;
         border-radius: 10px;
         font: inherit;
+        font-weight: 600;
         cursor: pointer;
         flex-shrink: 0;
       }
       .primary-btn {
-        width: 36px;
-        height: 36px;
+        height: 34px;
+        padding: 0 12px;
         background: var(--accent);
         color: var(--accent-foreground);
       }
       .primary-btn[aria-pressed="true"] { background: var(--default); color: var(--foreground); }
-      .primary-btn svg { width: 18px; height: 18px; }
+      .primary-btn svg { width: 15px; height: 15px; }
       .icon-btn {
-        width: 32px;
-        height: 32px;
+        width: 30px;
+        height: 30px;
         padding: 0;
         border-radius: 8px;
         color: var(--foreground);
         background: transparent;
       }
-      .icon-btn.secondary { background: var(--default); }
-      .icon-btn svg { width: 16px; height: 16px; color: currentColor; }
+      .action-btn {
+        flex: 1;
+        height: 30px;
+        padding: 0 8px;
+        border-radius: 8px;
+        font-size: 12px;
+        font-weight: 500;
+        background: var(--default);
+        color: var(--foreground);
+      }
+      .icon-btn svg, .action-btn svg { width: 15px; height: 15px; color: currentColor; }
       button:hover { box-shadow: inset 0 0 0 1px currentColor; }
       button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
       .spacer { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; font-weight: 600; font-size: 13px; }
@@ -1213,7 +1510,8 @@
         gap: 8px;
       }
       .row { display: flex; align-items: center; gap: 6px; }
-      .row svg { width: 15px; height: 15px; color: var(--muted); flex-shrink: 0; }
+      .row svg { width: 14px; height: 14px; color: var(--muted); flex-shrink: 0; }
+      .lbl { font-size: 12px; color: var(--muted); white-space: nowrap; }
       select, input[type="text"] {
         box-sizing: border-box;
         height: 28px;
@@ -1223,19 +1521,19 @@
         background: var(--surface);
         color: var(--foreground);
         font: inherit;
-        font-size: 11px;
+        font-size: 12px;
       }
       input[type="text"] { flex: 1; min-width: 0; }
-      .check { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted); cursor: pointer; white-space: nowrap; }
+      .check { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); cursor: pointer; white-space: nowrap; }
       .check input { margin: 0; accent-color: var(--accent); }
       .badge {
-        min-width: 18px;
-        height: 18px;
-        padding: 0 4px;
+        min-width: 20px;
+        height: 20px;
+        padding: 0 5px;
         border-radius: 999px;
         background: var(--default);
         color: var(--muted);
-        font-size: 10px;
+        font-size: 11px;
         font-weight: 600;
         display: inline-grid;
         place-items: center;
@@ -1272,12 +1570,14 @@
     button.setAttribute('aria-label', '开始连播');
     button.title = '开始连播';
     const playIcon = makeSvg(PLAY_D, true);
-    button.append(playIcon);
+    const playText = document.createElement('span');
+    playText.textContent = '开始连播';
+    button.append(playIcon, playText);
     button.addEventListener('click', toggle);
 
     const brand = document.createElement('div');
     brand.className = 'spacer';
-    brand.append(makeSvg('M5 5.5 15 12 5 18.5z M19 5v14'));
+    brand.append(makeSvg('M5 5.5 15 12 5 18.5z M19 5v14'), '连播');
 
     const settingsBtn = document.createElement('button');
     settingsBtn.type = 'button';
@@ -1310,11 +1610,13 @@
     const refreshRow = document.createElement('div');
     refreshRow.className = 'row';
     const clockSvg = makeSvg('M12 7v5l3 2 M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z');
-    clockSvg.setAttribute('title', '定时保活刷新');
+    const refreshLbl = document.createElement('span');
+    refreshLbl.className = 'lbl';
+    refreshLbl.textContent = '保活刷新';
     const refreshSelect = document.createElement('select');
     refreshSelect.setAttribute('aria-label', '定时保活刷新间隔');
     refreshSelect.title = '定时保活刷新间隔';
-    for (const [val, text] of [['0', '关'], ['5', '5m'], ['10', '10m'], ['15', '15m'], ['30', '30m']]) {
+    for (const [val, text] of [['0', '关闭'], ['5', '5 分钟'], ['10', '10 分钟'], ['15', '15 分钟'], ['30', '30 分钟']]) {
       const opt = document.createElement('option');
       opt.value = val;
       opt.textContent = text;
@@ -1324,7 +1626,10 @@
     refreshSelect.addEventListener('change', () => {
       api?.saveConfig?.({ keepAliveMinutes: Number(refreshSelect.value) });
     });
+    refreshRow.append(clockSvg, refreshLbl, refreshSelect);
 
+    const toggleRow = document.createElement('div');
+    toggleRow.className = 'row';
     const autoStartLabel = document.createElement('label');
     autoStartLabel.className = 'check';
     autoStartLabel.title = '打开当前站点时自动启动连播';
@@ -1334,7 +1639,7 @@
     autoStartCheck.addEventListener('change', () => {
       api?.saveConfig?.({ autoStart: autoStartCheck.checked });
     });
-    autoStartLabel.append(autoStartCheck, '自启');
+    autoStartLabel.append(autoStartCheck, '自动启动');
 
     const autoLoginLabel = document.createElement('label');
     autoLoginLabel.className = 'check';
@@ -1345,29 +1650,31 @@
     autoLoginCheck.addEventListener('change', () => {
       api?.saveConfig?.({ autoTokenLogin: autoLoginCheck.checked });
     });
-    autoLoginLabel.append(autoLoginCheck, '重登');
-
-    refreshRow.append(clockSvg, refreshSelect, autoStartLabel, autoLoginLabel);
+    autoLoginLabel.append(autoLoginCheck, '掉线自动重登');
+    toggleRow.append(autoStartLabel, autoLoginLabel);
 
     const tokenRow = document.createElement('div');
     tokenRow.className = 'row';
     const keySvg = makeSvg('M15 7a4 4 0 1 0-3.8 5.2L4 19.4V21h3v-2h2v-2h2l1.8-1.8A4 4 0 0 0 15 7Z');
     const tokenInput = document.createElement('input');
     tokenInput.type = 'text';
-    tokenInput.placeholder = 'Token / Cookie';
+    tokenInput.placeholder = '粘贴 Token / Cookie / JSON';
     tokenInput.setAttribute('aria-label', '手动输入 Token');
     tokenInput.title = '粘贴 Token / Cookie / JSON（留空用已缓存）';
 
     const tokenBadge = document.createElement('span');
     tokenBadge.className = 'badge';
     tokenBadge.title = '已缓存 Token 项数';
+    tokenRow.append(keySvg, tokenInput, tokenBadge);
 
+    const tokenBtnsRow = document.createElement('div');
+    tokenBtnsRow.className = 'row';
     const cacheBtn = document.createElement('button');
     cacheBtn.type = 'button';
-    cacheBtn.className = 'icon-btn secondary';
+    cacheBtn.className = 'action-btn';
     cacheBtn.setAttribute('aria-label', '缓存当前 Token');
     cacheBtn.title = '缓存当前 Token';
-    cacheBtn.append(makeSvg('M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z M17 21v-8H7v8 M7 3v5h8'));
+    cacheBtn.append(makeSvg('M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z M17 21v-8H7v8 M7 3v5h8'), '缓存Token');
     cacheBtn.addEventListener('click', () => {
       api?.captureNow?.();
       updateBadge();
@@ -1375,17 +1682,17 @@
 
     const loginBtn = document.createElement('button');
     loginBtn.type = 'button';
-    loginBtn.className = 'icon-btn secondary';
+    loginBtn.className = 'action-btn';
     loginBtn.setAttribute('aria-label', 'Token 登录');
     loginBtn.title = '使用缓存或输入的 Token 登录';
-    loginBtn.append(makeSvg('M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4 M10 17l5-5-5-5 M15 12H3'));
+    loginBtn.append(makeSvg('M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4 M10 17l5-5-5-5 M15 12H3'), 'Token登录');
     loginBtn.addEventListener('click', () => {
       api?.loginWithToken?.(tokenInput.value);
       updateBadge();
     });
 
-    tokenRow.append(keySvg, tokenInput, tokenBadge, cacheBtn, loginBtn);
-    settings.append(refreshRow, tokenRow);
+    tokenBtnsRow.append(cacheBtn, loginBtn);
+    settings.append(refreshRow, toggleRow, tokenRow, tokenBtnsRow);
 
     const details = document.createElement('div');
     details.className = 'details';
@@ -1428,11 +1735,19 @@
       button.title = label;
       button.setAttribute('aria-pressed', String(active));
       playIcon.firstElementChild.setAttribute('d', active ? STOP_D : PLAY_D);
+      playText.textContent = label;
       if (!settings.hidden) updateBadge();
     } };
   };
   // END OPTIONAL
 
-  scan();
-  setInterval(scan, 750);
+  function boot() {
+    scan();
+    setInterval(scan, 750);
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+  } else {
+    boot();
+  }
 })();

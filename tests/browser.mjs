@@ -43,14 +43,18 @@ export async function run(browser) {
         onRequest?.(route.request());
         const reqUrl = new URL(route.request().url());
         const body = pages[reqUrl.pathname] ?? html;
+        const resolved = typeof body === 'function' ? body(reqUrl) : body;
+        if (reqUrl.pathname.startsWith('/api/')) {
+          route.fulfill({ contentType: 'application/json; charset=utf-8', body: resolved });
+          return;
+        }
         route.fulfill({
           contentType: 'text/html; charset=utf-8',
-          body: '<meta name="viewport" content="width=device-width, initial-scale=1">' +
-            (typeof body === 'function' ? body(reqUrl) : body),
+          body: '<meta name="viewport" content="width=device-width, initial-scale=1">' + resolved,
         });
       });
       await page.addInitScript({
-        content: `if (window === window.top) addEventListener("DOMContentLoaded", () => {\n${script}\n});`,
+        content: `if (window === window.top) {\n${script}\n}`,
       });
       await page.goto(origin + path);
       await test(page);
@@ -380,6 +384,73 @@ export async function run(browser) {
     },
   });
   reports.push('Staff 入口自动跳转 + 竖排 div 考核内容菜单（必修/选修/拓展）样式态识别与 SVG 面板交互');
+
+  // 6. Backend API data discovery (未播放/未放完 from fetch JSON, no "学习中" in DOM)
+  await fixture(source, '', async page => {
+    await page.evaluate(() => {
+      localStorage.setItem('VedioFaster.config', JSON.stringify({
+        keepAliveMinutes: 10,
+        autoTokenLogin: true,
+        finishDelayMs: 300,
+        tabSettleMs: 300,
+      }));
+    });
+    await page.getByRole('button', { name: '开始连播' }).click();
+    await page.waitForURL(url => url.pathname === '/play-api' && url.searchParams.get('id') === 'unplayed-1', { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+  }, {
+    origin: 'https://api-school.test',
+    path: '/list',
+    pages: {
+      '/list': `
+        <div role="tablist">
+          <button role="tab" aria-selected="true">学习中</button>
+          <button role="tab" aria-selected="false">未播放</button>
+          <button role="tab" aria-selected="false">已完成</button>
+        </div>
+        <ul id="courses"></ul>
+        <script>
+          setTimeout(() => fetch('/api/courses').then(r => r.json()).then(data => {
+            document.getElementById('courses').innerHTML = data.rows.map(r =>
+              '<li data-id="' + r.id + '"><span>' + r.courseName + '</span><a href="' + r.playUrl + '">播放</a></li>'
+            ).join('');
+          }), 100);
+        </script>`,
+      '/api/courses': () => JSON.stringify({
+        rows: [
+          { id: 'done-1', courseName: '已播完视频', progress: 100, playUrl: '/play-api?id=done-1' },
+          { id: 'unplayed-1', courseName: '未播放视频一', progress: 0, status: '未播放', playUrl: '/play-api?id=unplayed-1' },
+        ],
+      }),
+      '/play-api': video(long),
+    },
+  });
+  reports.push('后台数据解析：自动拦截 API JSON 查找未播放/未放完视频并直接播放');
+
+  // 7. Background playback guard when switching windows/tabs (blur + visibilitychange + forced pause)
+  await fixture(source, `${video(long)}<script>
+    window.siteBlurFired = false;
+    window.addEventListener('blur', () => {
+      window.siteBlurFired = true;
+      document.querySelector('video').pause();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) document.querySelector('video').pause();
+    });
+  </script>`, async page => {
+    await page.getByRole('button', { name: '开始连播' }).click();
+    await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+    // Simulate switching away from window (blur event)
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+    assert.equal(await page.evaluate(() => window.siteBlurFired), false, 'Site blur listener should be blocked');
+    assert.equal(await page.evaluate(() => document.hidden), false);
+    assert.equal(await page.evaluate(() => document.hasFocus()), true);
+    // Even if a site timer forcefully pauses the video while blurred, script must resume it!
+    await page.evaluate(() => document.querySelector('video').pause());
+    await page.waitForTimeout(800);
+    assert.equal(await page.locator('video').evaluate(v => v.paused), false, 'Video should stay playing in background');
+  }, { origin: 'https://bg-play.test' });
+  reports.push('后台切窗播放保护：拦截切窗暂停并自动恢复后台续播');
 
   return { fullLines: lines(source), basicLines: lines(basic), reports };
 }
