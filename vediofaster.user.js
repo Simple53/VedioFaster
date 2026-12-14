@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VedioFaster 通用视频连播
 // @namespace    https://github.com/Simple53/VedioFaster
-// @version      0.1.0
+// @version      0.1.1
 // @description  通用网页视频连播：自动识别课程目录与并列菜单（必修/选修/拓展等）、定时保活防超时、浏览器缓存 Token 登录
 // @match        *://*/*
 // @noframes
@@ -179,6 +179,7 @@
   const DEFAULT_CONFIG = {
     keepAliveMinutes: 10,
     autoTokenLogin: true,
+    autoStart: false,
     stallTimeoutSec: 90,
     finishDelayMs: 4000,
     tabSettleMs: 1200,
@@ -209,6 +210,11 @@
     return next;
   }
 
+  if (!enabled && getConfig().autoStart) {
+    enabled = true;
+    sSet(key, 'true');
+  }
+
   function isDisabledControl(el) {
     if (!el || !visible(el)) return true;
     if (el.closest('[inert], [hidden], [aria-disabled="true"]')) return true;
@@ -221,13 +227,13 @@
     if (el.getAttribute('aria-selected') === 'true') return true;
     if (['page', 'true', 'step'].includes(el.getAttribute('aria-current'))) return true;
     const cls = typeof el.className === 'string' ? el.className : '';
-    if (/(?:^|[-_\s])(active|selected|current|is-active|is-selected|tabs-selected|layui-this|ant-tabs-tab-active|on|cur)(?:$|[-_\s])/i.test(cls)) {
+    if (/(?:^|[-_\s])(active|selected|select|current|is-active|is-selected|tabs-selected|layui-this|ant-tabs-tab-active|checked|choosed|chosen|primary|highlight|on|cur)(?:$|[-_\s])/i.test(cls)) {
       return true;
     }
     const parent = el.parentElement;
     if (parent && (parent.localName === 'li' || parent.getAttribute('role') === 'presentation')) {
       const pCls = typeof parent.className === 'string' ? parent.className : '';
-      if (/(?:^|[-_\s])(active|selected|current|is-active|tabs-selected|layui-this|on|cur)(?:$|[-_\s])/i.test(pCls)) {
+      if (/(?:^|[-_\s])(active|selected|select|current|is-active|tabs-selected|layui-this|checked|choosed|chosen|on|cur)(?:$|[-_\s])/i.test(pCls)) {
         return true;
       }
     }
@@ -433,7 +439,9 @@
   const IN_PROGRESS_RE = /(?:学习中|进行中|继续学习|继续观看|未看完|in\s*progress|continue)/i;
   const PENDING_RE = /(?:未学习|未开始|未完成|待学习|去学习|开始学习|未观看|0(?:\.0+)?\s*%|not\s*started|unwatched|pending)/i;
   const STUDY_BTN_RE = /^(?:继续学习|开始学习|进入学习|去学习|学习|观看|播放|听课|立即学习|进入观看|study|learn|watch|play|start|continue)$/i;
-  const ENTRY_BTN_RE = /^(?:进入学习|开始学习|继续学习|去学习|进行中|进入课程|开始培训|enter\s*course|continue\s*learning|start\s*learning)$/i;
+  const ENTRY_LEARN_RE = /^(?:进入学习|开始学习|继续学习|去学习|进入课程|开始培训|立即学习|enter\s*course|continue\s*learning|start\s*learning)$/i;
+  const ENTRY_BTN_RE = /^(?:进入学习|开始学习|继续学习|去学习|进行中|进入课程|开始培训|立即学习|enter\s*course|continue\s*learning|start\s*learning)$/i;
+  const PORTAL_LINK_RE = /\/(?:detailstaffprogress|detailstraining|courseprogress|trainingdetail|studydetail|mycourses?)\b/i;
   const RETURN_BTN_RE = /^(?:返回目录|返回课程|返回列表|返回培训|课程目录|back\s*to\s*(?:course|catalog|list))$/i;
   const NEXT_PAGE_RE = /^(?:下一页|下页|next\s*page|next|>|›|»)$/i;
 
@@ -484,7 +492,7 @@
     return null;
   }
 
-  function findCourseItems(root = document) {
+  function findCourseItems(root = document, excludeContainer = null) {
     const raw = [
       ...root.querySelectorAll('tbody tr, tr[id*="row"], tr'),
       ...root.querySelectorAll('[role="listitem"], [role="treeitem"], [class*="course"], [class*="lesson"], [class*="chapter"], [class*="video-item"], [class*="study-item"], [class*="card"], article, li'),
@@ -493,15 +501,17 @@
     const candidates = [];
     for (const el of raw) {
       if (seen.has(el) || !visible(el)) continue;
+      if (excludeContainer && excludeContainer.contains(el)) continue;
       if (el.localName === 'tr' && el.closest('thead')) continue;
       if (el.localName === 'tr' && !el.querySelector('td')) continue;
       if (el.closest('[role="tablist"], .nav-tabs, .el-tabs__nav, .ant-tabs-nav-list, .layui-tab-title')) continue;
       seen.add(el);
+      const text = normalize(el.innerText || el.textContent);
+      if (!text || text.length > 500 || ENTRY_BTN_RE.test(text)) continue;
       const status = itemStatus(el);
       const action = findActionInItem(el);
-      const text = normalize(el.innerText || el.textContent);
-      if (!text || text.length > 500) continue;
-      if (status !== 'unknown' || (action && STUDY_BTN_RE.test(normalize(action.value || action.textContent)))) {
+      if ((status !== 'unknown' && (action || status === 'done')) ||
+          (action && STUDY_BTN_RE.test(normalize(action.value || action.textContent)))) {
         candidates.push({ el, status, action, text });
       }
     }
@@ -550,6 +560,78 @@
     return items;
   }
 
+  function detectVisualActive(items) {
+    if (items.some(it => it.active) || items.length < 2) return items;
+    const bgCounts = new Map();
+    const bgs = items.map(it => {
+      const target = it.el;
+      const bg = target.ownerDocument.defaultView.getComputedStyle(target).backgroundColor || '';
+      bgCounts.set(bg, (bgCounts.get(bg) || 0) + 1);
+      return bg;
+    });
+    const uniqueIdx = bgs.findIndex(bg => bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent' && bgCounts.get(bg) === 1);
+    if (uniqueIdx >= 0 && bgCounts.size === 2) {
+      return items.map((it, idx) => idx === uniqueIdx ? { ...it, active: true } : it);
+    }
+    const colorCounts = new Map();
+    const colors = items.map(it => {
+      const color = it.el.ownerDocument.defaultView.getComputedStyle(it.el).color || '';
+      colorCounts.set(color, (colorCounts.get(color) || 0) + 1);
+      return color;
+    });
+    const uniqueColorIdx = colors.findIndex(c => c && colorCounts.get(c) === 1);
+    if (uniqueColorIdx >= 0 && colorCounts.size === 2) {
+      return items.map((it, idx) => idx === uniqueColorIdx ? { ...it, active: true } : it);
+    }
+    return items;
+  }
+
+  function findBottomUpCourseMenus() {
+    const nodes = [...document.querySelectorAll('button, a, li, div, span, p, dd')];
+    const leaves = [];
+    for (const el of nodes) {
+      if (!visible(el) || isDisabledControl(el)) continue;
+      if (el.closest('td, th, thead, tbody')) continue;
+      if (el.matches('a[href]') && el.origin !== location.origin) continue;
+      const label = normalize(el.getAttribute('aria-label') || el.textContent);
+      if (!label || label.length < 2 || label.length > 16) continue;
+      if (EXCLUDE_MENU_RE.test(label) || !COURSE_MENU_RE.test(label)) continue;
+      // Ensure leaf-most match (no visible child with the exact same label)
+      const hasSameChild = [...el.children].some(ch => visible(ch) && normalize(ch.textContent) === label);
+      if (hasSameChild) continue;
+      // Climb 1 level if parent is a dedicated button/item wrapper for this exact label
+      let target = el;
+      const p = el.parentElement;
+      if (p && visible(p) && normalize(p.textContent) === label &&
+          ['BUTTON', 'A', 'LI', 'DIV'].includes(p.tagName) && p.children.length <= 2) {
+        target = p;
+      }
+      leaves.push({ el: target, label });
+    }
+    const uniqueLeaves = [...new Map(leaves.map(item => [item.el, item])).values()];
+    const groups = new Map();
+    for (const item of uniqueLeaves) {
+      const parent = item.el.parentElement;
+      if (!parent) continue;
+      // If parent only wraps this single item (e.g. <div class="row"><button>必修课</button></div>), group by grandparent
+      const groupKey = (parent.children.length === 1 && parent.parentElement) ? parent.parentElement : parent;
+      if (!groups.has(groupKey)) groups.set(groupKey, []);
+      groups.get(groupKey).push({
+        el: item.el,
+        wrapper: parent === groupKey ? item.el : parent,
+        label: item.label,
+        active: isActiveElement(item.el) || (parent !== groupKey && isActiveElement(parent)),
+      });
+    }
+    const result = [];
+    for (const [container, rawItems] of groups) {
+      if (rawItems.length < 2 || rawItems.length > 15) continue;
+      const items = detectVisualActive(rawItems);
+      result.push({ container, items });
+    }
+    return result;
+  }
+
   function findSiblingTabGroup() {
     const containers = new Set([
       ...document.querySelectorAll('[role="tablist"], .nav-tabs, .nav-pills, .el-tabs__nav, .ant-tabs-nav-list, .layui-tab-title, .tabs, .tab-nav, .tab-header, .tab-list, .ivu-tabs-nav, .van-tabs__nav'),
@@ -559,8 +641,9 @@
     let best = null;
     for (const container of containers) {
       if (!visible(container)) continue;
-      const items = extractTabItems(container);
-      if (items.length < 2 || items.length > 20) continue;
+      const rawItems = extractTabItems(container);
+      if (rawItems.length < 2 || rawItems.length > 20) continue;
+      const items = detectVisualActive(rawItems);
       const courseMatches = items.filter(it => COURSE_MENU_RE.test(it.label)).length;
       const hasActive = items.some(it => it.active);
       const isSemanticTablist = container.matches('[role="tablist"], .nav-tabs, .el-tabs__nav, .ant-tabs-nav-list, .layui-tab-title, .tabs, .tab-nav, .tab-header, .tab-list');
@@ -577,6 +660,17 @@
         best = { container, tabs, score, courseMatches };
       }
     }
+
+    for (const { container, items } of findBottomUpCourseMenus()) {
+      const courseMatches = items.filter(it => COURSE_MENU_RE.test(it.label)).length;
+      const hasActive = items.some(it => it.active);
+      const score = items.length + courseMatches * 30 + (hasActive ? 15 : 0);
+      const tabs = items.map((it, idx) => ({ ...it, signature: tabSignature(it.el, idx) }));
+      if (!best || score > best.score) {
+        best = { container, tabs, score, courseMatches };
+      }
+    }
+
     return best;
   }
 
@@ -598,13 +692,27 @@
   }
 
   function findPortalEntry() {
-    const controls = [...document.querySelectorAll('a[href], button, [role="button"]')].filter(el => {
+    const directLinks = [...document.querySelectorAll('a[href]')].filter(link =>
+      !isDisabledControl(link) && !link.closest('header, nav, footer') &&
+      link.origin === location.origin && PORTAL_LINK_RE.test(link.pathname));
+    const uniqueHrefs = [...new Set(directLinks.map(l => l.href))];
+    if (uniqueHrefs.length === 1) return directLinks[0];
+
+    const controls = [...document.querySelectorAll('button, a[href], input[type="button"], [role="button"], [onclick]')].filter(el => {
       if (isDisabledControl(el)) return false;
       if (el.matches('a[href]') && (el.origin !== location.origin || el.getAttribute('href') === '#')) return false;
       const label = normalize(el.value || el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent);
       return ENTRY_BTN_RE.test(label);
     });
-    return controls.length === 1 ? controls[0] : null;
+    const learnBtns = controls.filter(el => {
+      const label = normalize(el.value || el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent);
+      return ENTRY_LEARN_RE.test(label);
+    });
+    if (learnBtns.length === 1) return learnBtns[0];
+    if (controls.length === 1) return controls[0];
+    const nativeButtons = controls.filter(el => el.matches('button, a[href], input[type="button"]'));
+    if (nativeButtons.length === 1) return nativeButtons[0];
+    return null;
   }
 
   function markOpening() {
@@ -818,8 +926,10 @@
         }
       }
 
-      const items = findCourseItems();
-      if (items.length > 0) {
+      const items = findCourseItems(document, tabGroup?.container);
+      const hasDone = items.some(it => it.status === 'done');
+      const hasActionablePending = items.some(it => (it.status === 'in_progress' || it.status === 'pending') && it.action);
+      if (items.length > 0 && (hasActionablePending || hasDone)) {
         const pending = items.filter(it => it.status === 'in_progress' || it.status === 'pending');
         const chosen = pending.find(it => it.status === 'in_progress') || pending[0];
         if (chosen && chosen.action) {
@@ -954,6 +1064,9 @@
     panelApi: {
       getConfig,
       saveConfig,
+      getTokenCount() {
+        return getTokenCache()?.count || 0;
+      },
       getTokenSummary() {
         const cache = getTokenCache();
         if (!cache) return '未缓存';
@@ -1026,14 +1139,14 @@
         --border: oklch(0.87 0.021 169);
         --default: oklch(0.94 0.016 169);
         box-sizing: border-box;
-        width: min(284px, calc(100vw - 32px));
+        width: min(228px, calc(100vw - 32px));
         color: var(--foreground);
         background: var(--surface);
         border: 1px solid var(--border);
         border-radius: 16px;
-        padding: 16px;
+        padding: 10px 12px;
         box-shadow: 0 4px 20px rgb(0 0 0 / 12%);
-        font: 400 13px/1.6 "Microsoft YaHei UI", "Noto Sans SC", "PingFang SC", sans-serif;
+        font: 400 12px/1.45 "Microsoft YaHei UI", "Noto Sans SC", "PingFang SC", sans-serif;
         line-break: strict;
         text-align: start;
       }
@@ -1048,72 +1161,93 @@
           --default: oklch(0.32 0.026 169);
         }
       }
-      header { display: flex; align-items: center; gap: 6px; font-size: 15px; font-weight: 600; }
-      header svg { width: 20px; height: 20px; color: var(--accent); flex-shrink: 0; }
-      .header-actions { display: flex; align-items: center; gap: 4px; margin-inline-start: auto; }
-      p { margin: 8px 0 12px; color: var(--muted); }
+      .bar { display: flex; align-items: center; gap: 6px; }
+      .status {
+        margin: 8px 0 0;
+        color: var(--muted);
+        font-size: 12px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
       button {
-        width: 100%;
-        min-height: 40px;
-        padding: 8px 12px;
+        display: inline-grid;
+        place-items: center;
         border: 0;
-        border-radius: 12px;
+        border-radius: 10px;
+        font: inherit;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .primary-btn {
+        width: 36px;
+        height: 36px;
         background: var(--accent);
         color: var(--accent-foreground);
-        font: inherit;
-        font-weight: 600;
-        cursor: pointer;
       }
-      button[aria-pressed="true"], button.secondary { background: var(--default); color: var(--foreground); }
-      button.secondary { min-height: 34px; font-size: 12px; font-weight: 500; border-radius: 10px; }
-      button:hover { box-shadow: inset 0 0 0 1px currentColor; }
-      button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      .primary-btn[aria-pressed="true"] { background: var(--default); color: var(--foreground); }
+      .primary-btn svg { width: 18px; height: 18px; }
       .icon-btn {
-        display: grid;
-        place-items: center;
-        width: 30px;
-        min-height: 30px;
+        width: 32px;
+        height: 32px;
         padding: 0;
         border-radius: 8px;
         color: var(--foreground);
         background: transparent;
       }
+      .icon-btn.secondary { background: var(--default); }
       .icon-btn svg { width: 16px; height: 16px; color: currentColor; }
+      button:hover { box-shadow: inset 0 0 0 1px currentColor; }
+      button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      .spacer { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; font-weight: 600; font-size: 13px; }
+      .spacer svg { width: 16px; height: 16px; color: var(--accent); flex-shrink: 0; }
       .collapse[aria-expanded="false"] svg { transform: rotate(180deg); }
-      .panel:has(.collapse[aria-expanded="false"]) { width: auto; padding: 8px 12px; }
+      .panel:has(.collapse[aria-expanded="false"]) { width: auto; padding: 6px 8px; }
+      .panel:has(.collapse[aria-expanded="false"]) .spacer { display: none; }
+      .details[hidden], .settings[hidden] { display: none; }
       .settings {
-        margin-top: 12px;
-        padding-top: 12px;
+        margin-top: 10px;
+        padding-top: 10px;
         border-top: 1px solid var(--border);
         display: grid;
         gap: 8px;
       }
-      .settings[hidden] { display: none; }
-      .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
-      .row label { color: var(--muted); }
+      .row { display: flex; align-items: center; gap: 6px; }
+      .row svg { width: 15px; height: 15px; color: var(--muted); flex-shrink: 0; }
       select, input[type="text"] {
         box-sizing: border-box;
-        padding: 5px 8px;
+        height: 28px;
+        padding: 2px 6px;
         border: 1px solid var(--border);
         border-radius: 8px;
         background: var(--surface);
         color: var(--foreground);
         font: inherit;
-        font-size: 12px;
+        font-size: 11px;
       }
-      input[type="text"] { width: 100%; }
-      .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-      .check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
+      input[type="text"] { flex: 1; min-width: 0; }
+      .check { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted); cursor: pointer; white-space: nowrap; }
       .check input { margin: 0; accent-color: var(--accent); }
-      .hint { font-size: 11px; color: var(--muted); }
+      .badge {
+        min-width: 18px;
+        height: 18px;
+        padding: 0 4px;
+        border-radius: 999px;
+        background: var(--default);
+        color: var(--muted);
+        font-size: 10px;
+        font-weight: 600;
+        display: inline-grid;
+        place-items: center;
+      }
     `;
-    const makeSvg = d => {
+    const makeSvg = (d, filled = false) => {
       const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
       svg.setAttribute('viewBox', '0 0 24 24');
       svg.setAttribute('aria-hidden', 'true');
       const path = document.createElementNS(svg.namespaceURI, 'path');
       path.setAttribute('d', d);
-      path.setAttribute('fill', 'none');
+      path.setAttribute('fill', filled ? 'currentColor' : 'none');
       path.setAttribute('stroke', 'currentColor');
       path.setAttribute('stroke-width', '1.75');
       path.setAttribute('stroke-linecap', 'round');
@@ -1122,18 +1256,34 @@
       return svg;
     };
 
+    const PLAY_D = 'M7 5.5 19 12 7 18.5z';
+    const STOP_D = 'M6.5 6.5h11v11h-11z';
+
     const panel = document.createElement('section');
     panel.className = 'panel';
     panel.setAttribute('aria-label', '视频连播');
 
-    const header = document.createElement('header');
-    const actions = document.createElement('div');
-    actions.className = 'header-actions';
+    const bar = document.createElement('div');
+    bar.className = 'bar';
+
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'primary-btn';
+    button.setAttribute('aria-label', '开始连播');
+    button.title = '开始连播';
+    const playIcon = makeSvg(PLAY_D, true);
+    button.append(playIcon);
+    button.addEventListener('click', toggle);
+
+    const brand = document.createElement('div');
+    brand.className = 'spacer';
+    brand.append(makeSvg('M5 5.5 15 12 5 18.5z M19 5v14'));
 
     const settingsBtn = document.createElement('button');
     settingsBtn.type = 'button';
     settingsBtn.className = 'icon-btn';
     settingsBtn.setAttribute('aria-label', '保活与 Token 设置');
+    settingsBtn.title = '保活与 Token 设置';
     settingsBtn.setAttribute('aria-expanded', 'false');
     settingsBtn.append(makeSvg('M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm7.4-3a7.4 7.4 0 0 0-.1-1.3l2-1.5-2-3.4-2.3.9a7.4 7.4 0 0 0-2.2-1.3L14.4 3h-4.8l-.4 2.4a7.4 7.4 0 0 0-2.2 1.3l-2.3-.9-2 3.4 2 1.5a7.4 7.4 0 0 0 0 2.6l-2 1.5 2 3.4 2.3-.9a7.4 7.4 0 0 0 2.2 1.3l.4 2.4h4.8l.4-2.4a7.4 7.4 0 0 0 2.2-1.3l2.3.9 2-3.4-2-1.5c.1-.4.1-.9.1-1.3Z'));
 
@@ -1141,113 +1291,144 @@
     collapse.type = 'button';
     collapse.className = 'icon-btn collapse';
     collapse.setAttribute('aria-label', '收起连播面板');
+    collapse.title = '收起连播面板';
     collapse.setAttribute('aria-expanded', 'true');
     collapse.append(makeSvg('m6 9 6 6 6-6'));
 
-    actions.append(settingsBtn, collapse);
-    header.append(makeSvg('M5 5.5 15 12 5 18.5z M19 5v14'), '视频连播', actions);
+    bar.append(button, brand, settingsBtn, collapse);
 
     const status = document.createElement('p');
+    status.className = 'status';
     status.setAttribute('role', 'status');
-
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.addEventListener('click', toggle);
 
     const settings = document.createElement('div');
     settings.className = 'settings';
     settings.hidden = true;
 
+    const cfg = api?.getConfig?.() || DEFAULT_CONFIG;
+
     const refreshRow = document.createElement('div');
     refreshRow.className = 'row';
-    const refreshLabel = document.createElement('label');
-    refreshLabel.textContent = '定时保活刷新';
+    const clockSvg = makeSvg('M12 7v5l3 2 M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z');
+    clockSvg.setAttribute('title', '定时保活刷新');
     const refreshSelect = document.createElement('select');
     refreshSelect.setAttribute('aria-label', '定时保活刷新间隔');
-    for (const [val, text] of [['0', '关闭'], ['5', '5 分钟'], ['10', '10 分钟'], ['15', '15 分钟'], ['30', '30 分钟']]) {
+    refreshSelect.title = '定时保活刷新间隔';
+    for (const [val, text] of [['0', '关'], ['5', '5m'], ['10', '10m'], ['15', '15m'], ['30', '30m']]) {
       const opt = document.createElement('option');
       opt.value = val;
       opt.textContent = text;
       refreshSelect.append(opt);
     }
-    const cfg = api?.getConfig?.() || DEFAULT_CONFIG;
     refreshSelect.value = String(cfg.keepAliveMinutes ?? 10);
     refreshSelect.addEventListener('change', () => {
       api?.saveConfig?.({ keepAliveMinutes: Number(refreshSelect.value) });
     });
-    refreshRow.append(refreshLabel, refreshSelect);
+
+    const autoStartLabel = document.createElement('label');
+    autoStartLabel.className = 'check';
+    autoStartLabel.title = '打开当前站点时自动启动连播';
+    const autoStartCheck = document.createElement('input');
+    autoStartCheck.type = 'checkbox';
+    autoStartCheck.checked = Boolean(cfg.autoStart);
+    autoStartCheck.addEventListener('change', () => {
+      api?.saveConfig?.({ autoStart: autoStartCheck.checked });
+    });
+    autoStartLabel.append(autoStartCheck, '自启');
 
     const autoLoginLabel = document.createElement('label');
     autoLoginLabel.className = 'check';
+    autoLoginLabel.title = '超时掉线时自动用缓存 Token 登录';
     const autoLoginCheck = document.createElement('input');
     autoLoginCheck.type = 'checkbox';
     autoLoginCheck.checked = cfg.autoTokenLogin !== false;
     autoLoginCheck.addEventListener('change', () => {
       api?.saveConfig?.({ autoTokenLogin: autoLoginCheck.checked });
     });
-    autoLoginLabel.append(autoLoginCheck, '超时掉线时自动用缓存 Token 登录');
+    autoLoginLabel.append(autoLoginCheck, '重登');
 
-    const tokenMeta = document.createElement('div');
-    tokenMeta.className = 'hint';
+    refreshRow.append(clockSvg, refreshSelect, autoStartLabel, autoLoginLabel);
 
+    const tokenRow = document.createElement('div');
+    tokenRow.className = 'row';
+    const keySvg = makeSvg('M15 7a4 4 0 1 0-3.8 5.2L4 19.4V21h3v-2h2v-2h2l1.8-1.8A4 4 0 0 0 15 7Z');
     const tokenInput = document.createElement('input');
     tokenInput.type = 'text';
-    tokenInput.placeholder = '粘贴 Token / Cookie / JSON（留空用已缓存）';
+    tokenInput.placeholder = 'Token / Cookie';
     tokenInput.setAttribute('aria-label', '手动输入 Token');
+    tokenInput.title = '粘贴 Token / Cookie / JSON（留空用已缓存）';
 
-    const btnGrid = document.createElement('div');
-    btnGrid.className = 'btn-grid';
+    const tokenBadge = document.createElement('span');
+    tokenBadge.className = 'badge';
+    tokenBadge.title = '已缓存 Token 项数';
+
     const cacheBtn = document.createElement('button');
     cacheBtn.type = 'button';
-    cacheBtn.className = 'secondary';
-    cacheBtn.textContent = '缓存当前 Token';
+    cacheBtn.className = 'icon-btn secondary';
+    cacheBtn.setAttribute('aria-label', '缓存当前 Token');
+    cacheBtn.title = '缓存当前 Token';
+    cacheBtn.append(makeSvg('M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z M17 21v-8H7v8 M7 3v5h8'));
     cacheBtn.addEventListener('click', () => {
       api?.captureNow?.();
-      tokenMeta.textContent = `Token 缓存：${api?.getTokenSummary?.() || '未缓存'}`;
+      updateBadge();
     });
 
     const loginBtn = document.createElement('button');
     loginBtn.type = 'button';
-    loginBtn.className = 'secondary';
-    loginBtn.textContent = 'Token 登录';
+    loginBtn.className = 'icon-btn secondary';
+    loginBtn.setAttribute('aria-label', 'Token 登录');
+    loginBtn.title = '使用缓存或输入的 Token 登录';
+    loginBtn.append(makeSvg('M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4 M10 17l5-5-5-5 M15 12H3'));
     loginBtn.addEventListener('click', () => {
       api?.loginWithToken?.(tokenInput.value);
-      tokenMeta.textContent = `Token 缓存：${api?.getTokenSummary?.() || '未缓存'}`;
+      updateBadge();
     });
-    btnGrid.append(cacheBtn, loginBtn);
 
-    settings.append(refreshRow, autoLoginLabel, tokenMeta, tokenInput, btnGrid);
+    tokenRow.append(keySvg, tokenInput, tokenBadge, cacheBtn, loginBtn);
+    settings.append(refreshRow, tokenRow);
 
-    const controls = document.createElement('div');
-    controls.append(status, button, settings);
+    const details = document.createElement('div');
+    details.className = 'details';
+    details.append(status, settings);
+
+    function updateBadge() {
+      const count = api?.getTokenCount?.() || 0;
+      tokenBadge.textContent = String(count);
+      tokenBadge.title = `Token 缓存：${api?.getTokenSummary?.() || '未缓存'}`;
+    }
 
     settingsBtn.addEventListener('click', () => {
-      if (controls.hidden) {
-        controls.hidden = false;
+      if (details.hidden) {
+        details.hidden = false;
         collapse.setAttribute('aria-expanded', 'true');
         collapse.setAttribute('aria-label', '收起连播面板');
+        collapse.title = '收起连播面板';
       }
       settings.hidden = !settings.hidden;
       settingsBtn.setAttribute('aria-expanded', String(!settings.hidden));
-      tokenMeta.textContent = `Token 缓存：${api?.getTokenSummary?.() || '未缓存'}`;
+      updateBadge();
     });
 
     collapse.addEventListener('click', () => {
-      controls.hidden = !controls.hidden;
-      collapse.setAttribute('aria-expanded', String(!controls.hidden));
-      collapse.setAttribute('aria-label', controls.hidden ? '展开连播面板' : '收起连播面板');
+      details.hidden = !details.hidden;
+      collapse.setAttribute('aria-expanded', String(!details.hidden));
+      const label = details.hidden ? '展开连播面板' : '收起连播面板';
+      collapse.setAttribute('aria-label', label);
+      collapse.title = label;
     });
 
-    panel.append(header, controls);
+    panel.append(bar, details);
     root.append(style, panel);
     document.body.append(host);
     return { update(active, message) {
       status.textContent = message;
-      button.textContent = active ? '停止连播' : '开始连播';
+      status.title = message;
+      const label = active ? '停止连播' : '开始连播';
+      button.setAttribute('aria-label', label);
+      button.title = label;
       button.setAttribute('aria-pressed', String(active));
-      if (!settings.hidden) {
-        tokenMeta.textContent = `Token 缓存：${api?.getTokenSummary?.() || '未缓存'}`;
-      }
+      playIcon.firstElementChild.setAttribute('d', active ? STOP_D : PLAY_D);
+      if (!settings.hidden) updateBadge();
     } };
   };
   // END OPTIONAL

@@ -308,6 +308,79 @@ export async function run(browser) {
   });
   reports.push('浏览器缓存 Token 登录：超时跳转登录页后自动恢复缓存 Token 并返回续播');
 
+  // 5. /Staff portal auto-jump + vertical custom-div sidebar menu (考核内容: 必修课/选修课/拓展课, style-only active state)
+  await fixture(source, '', async page => {
+    await page.evaluate(() => {
+      localStorage.setItem('VedioFaster.config', JSON.stringify({
+        keepAliveMinutes: 10,
+        autoTokenLogin: true,
+        autoStart: true,
+        finishDelayMs: 300,
+        tabSettleMs: 300,
+      }));
+    });
+    // Reload /Staff with autoStart enabled -> should automatically jump through /Staff -> /Staff/DetailsTraining -> catalog -> play all 3 sidebar categories!
+    await page.goto('https://portal-staff.test/Staff');
+    await page.waitForURL(url => url.pathname === '/Staff/ShowVideo' && url.searchParams.get('id') === 'elec-1', { timeout: 15000 });
+    await page.waitForURL(url => url.pathname === '/Staff/ShowVideo' && url.searchParams.get('id') === 'ext-1', { timeout: 15000 });
+    await page.getByText('全部菜单课程已学完', { exact: true }).waitFor({ timeout: 15000 });
+    // Verify SVG icon controls exist in panel
+    await page.getByRole('button', { name: '保活与 Token 设置' }).click();
+    await page.getByRole('button', { name: '缓存当前 Token' }).waitFor();
+    await page.getByRole('button', { name: 'Token 登录' }).waitFor();
+  }, {
+    origin: 'https://portal-staff.test',
+    path: '/Staff',
+    pages: {
+      '/Staff': `
+        <div class="card">
+          <span>2026年度培训</span>
+          <button onclick="location.href='/Staff/DetailsTraining'">进行中</button>
+        </div>`,
+      '/Staff/DetailsTraining': `
+        <button onclick="window.open('/Staff/DetailStaffProgress')">进入学习</button>`,
+      '/Staff/DetailStaffProgress': `
+        <div style="display:flex;gap:16px">
+          <div class="left-panel">
+            <h3>考核内容</h3>
+            <div id="m-req" onclick="pick('req')" style="padding:10px;background:#5476ce;color:#fff">必修课</div>
+            <div id="m-elec" onclick="pick('elec')" style="padding:10px;background:#fff;color:#5476ce">选修课</div>
+            <div id="m-ext" onclick="pick('ext')" style="padding:10px;background:#fff;color:#5476ce">拓展课</div>
+          </div>
+          <table><tbody id="rows"></tbody></table>
+        </div>
+        <script>
+          const done = JSON.parse(sessionStorage.getItem('staffDone') || '[]');
+          const cats = {
+            req: [{ id: 'req-1', title: '必修课程1', status: '已完成' }],
+            elec: [{ id: 'elec-1', title: '选修课程1', status: done.includes('elec-1') ? '已完成' : '未学习' }],
+            ext: [{ id: 'ext-1', title: '拓展课程1', status: done.includes('ext-1') ? '已完成' : '未学习' }],
+          };
+          window.pick = function(key) {
+            for (const k of ['req', 'elec', 'ext']) {
+              const el = document.getElementById('m-' + k);
+              el.style.background = k === key ? '#5476ce' : '#fff';
+              el.style.color = k === key ? '#fff' : '#5476ce';
+            }
+            document.getElementById('rows').innerHTML = cats[key].map(it =>
+              '<tr><td>' + it.title + '</td><td>' + it.status + '</td><td><button onclick="window.open(\\'/Staff/ShowVideo?id=' + it.id + '\\')">学习</button></td></tr>'
+            ).join('');
+          };
+          pick('req');
+        </script>`,
+      '/Staff/ShowVideo': `<main></main><script>
+        const id = new URLSearchParams(location.search).get('id');
+        document.querySelector('main').innerHTML = ${JSON.stringify(video(short))};
+        document.querySelector('video').addEventListener('ended', () => {
+          const done = JSON.parse(sessionStorage.getItem('staffDone') || '[]');
+          if (!done.includes(id)) done.push(id);
+          sessionStorage.setItem('staffDone', JSON.stringify(done));
+        });
+      </script>`,
+    },
+  });
+  reports.push('Staff 入口自动跳转 + 竖排 div 考核内容菜单（必修/选修/拓展）样式态识别与 SVG 面板交互');
+
   return { fullLines: lines(source), basicLines: lines(basic), reports };
 }
 
